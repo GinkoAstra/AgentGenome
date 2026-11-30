@@ -1,125 +1,100 @@
-# Core concepts
+# Core Concepts
 
-AgentGenome coordinates work that must be repeatable, inspectable, and accepted against explicit criteria. Its central rule is simple: **publishing a candidate and accepting a result are different facts.**
+AgentGenome brings Kubernetes-style declarative orchestration, Git worktree isolation, and deterministic contract verification to multi-Agent workflows.
 
-## From a confirmed SOP to an accepted Run
+Its foundational rule is simple: **a physical process exit is never a business completion.** An Agent finishing a turn only updates container status; a workflow stage succeeds only when declared artifacts pass independent review/merge rules and deterministic exit verification.
 
-```text
-1. Author       Teacher + human agree on inputs, outputs, tools, and acceptance rules
-2. Define       Graph YAML declares Agents, Tasks, Nodes, dependencies, and budgets
-3. Publish      API freezes the definition and returns a content-addressed reference
-4. Freeze       Run inputs are uploaded as immutable artifacts
-5. Execute      Scheduler, Controller, and Backend run Nodes as dependencies become ready
-6. Review       A parent or declared Checker accepts, revises, or expands a candidate
-7. Commit       Scheduler persists the accepted candidate as the Node output
-8. Deliver      Only accepted artifacts become downstream inputs or exported deliveries
-9. Observe      Trace reads the same persistent facts without controlling the Run
+---
+
+## 1. The Three-Layer Data Plane: `Node -> Worker -> Agent`
+
+AgentGenome maps workflow execution onto three distinct hierarchy levels—mirroring Kubernetes **`Service/Job -> Pod -> Container`**. Every entity separates **`Spec`** (desired state, written only by the Publisher or `Scheduler`) from **`Status`** (observed facts, reported only by `PodController`), guarded by monotonic `revision` Compare-And-Swap (CAS).
+
+```mermaid
+flowchart TB
+    subgraph G["Run / Graph · SOP Breadth (Milestone Artifact DAG)"]
+        direction LR
+        NA["Node A (Blueprint & Audit)"] --> NB["Node B (Verified Bundle)"] --> NC["Node C (Release Receipt)"]
+    end
+
+    subgraph N_DEEP["Inside Node A · Task Depth (Worker Tree + Sibling DAG)"]
+        W1["Worker Pod 1: Scope Inventory"]
+        W2["Worker Pod 2: Parallel Analysis"]
+        W3["Worker Pod 3: Synthesis & Review"]
+        W1 & W2 -->|"dependsOn (Join: All)"| W3
+    end
+
+    subgraph W_POD["Inside Worker Pod 3 · Resource Sandbox (1 : M Agents)"]
+        NS["Pod Namespace: Shared main + Isolated Git Worktrees"]
+        A1["Agent: Architect (@feat-dag)"]
+        A2["Agent: Read-Only Auditor (@main, merger)"]
+    end
+
+    NA === N_DEEP
+    W3 === W_POD
 ```
 
-A Teacher helps author and operate this workflow. It is not a second runtime, and closing the Teacher session does not stop the service or cancel a Run.
+| Layer | Kubernetes Analogy | Boundary & Responsibility | Status Lifecycle |
+| :--- | :--- | :--- | :--- |
+| **`Node`** | `Service` / Stage Job | **Business acceptance boundary (Breadth):** Freezes stage `inputs`, optional human `startGate`, required output keys, and deterministic `spec/verify_*.py` exit contract. Downstream `Nodes` consume only verified stage outputs and never depend on internal `Worker` topology. | `Pending` → `Running` → `Blocked` / `Succeeded` / `Failed` / `Cancelled` |
+| **`Worker`** | `Pod` | **Minimum resource & sandbox boundary (Depth):** Owns a `Pod Namespace` (shared `main` workspace + isolated Git `worktrees`), a conserved `Quota` budget, permission allowlists, and `1..M` collaborating `Agents`. Supports both vertical recursive trees (`parent_worker_id`) and horizontal sibling orchestration (`depends_on` + `JoinRule::All \| Any(k)`). | `Pending` → `Ready` → `Running` → `Waiting` (children active) → `Succeeded` / `Failed` / `Stopped` |
+| **`Agent`** | `Container` | **Single-session process boundary (`Adapter` CRI):** Runs one model/CLI/program reasoning loop (`qoder`, `codex`, `claude`, `pi`, or `program`) mounted onto a specific Git branch (`mountBranch`) with strict `write_paths`, `host_tools`, and `primitives` allowlists. | `Waiting` → `Starting` → `Active` → `Idle` → `ExitedOk` / `Stopped` / `Failed` / `Unknown` |
 
-## Graph, revision, and Run
+### Why Separate Breadth (`Node`) from Depth (`Worker`)?
 
-A **Graph** is a versioned workflow definition. It contains named Agents, Tasks, Nodes, dependencies, input bindings, and budgets. The current format is `agentgenome-graph-definition/2`.
+- **Breadth (`Graph` of `Nodes`)** speaks to humans and business milestones: every `Node` represents a concrete **noun artifact** or **verified state receipt** (never vague verbs like *"investigate"* or *"optimize"*).
+- **Depth (`Workers` inside a `Node`)** handles execution mechanics: single-instance retries, map-reduce sharding, best-of-$k$ (`JoinRule::Any(1)`), and heterogeneous parallel pipelines are all expressed uniformly via **vertical quota trees + sibling `depends_on` edges + `JoinRule`**, without hardcoding workflow strategy enums.
 
-Publishing produces a `definition_ref` for exact definition bytes and a revision number. A **Run** pins one definition reference and complete input artifact references. Editing a local YAML or input file later cannot reinterpret an existing Run.
+---
 
-To evolve a workflow, publish a new revision against the expected `base_revision`, then create a new Run. The old definition, Run, reviews, and outputs remain historical facts.
+## 2. Three Non-Negotiable Data Plane Invariants
 
-## Agent, Task, and Node
+1. **Physical Exit Never Implies Business Success:**
+   An `Agent` reaching `Idle` or `ExitedOk` updates only `Agent.status`. For a `Worker` Pod and its enclosing `Node` to reach `Succeeded`, authorized `mergers` must cleanly merge candidate changes into the Pod's `main` branch, all declared `io.outputs` / `requiredOutputs` must exist, and the `Node`'s deterministic `spec/verify_*.py` verifier must exit `0` (otherwise `PodController` rolls `main` back).
+2. **Strict Quota Conservation (`Child <= Parent`):**
+   Every `Run` and `Worker` carries a 5-dimensional `Quota` (`maxProviderCalls`, `maxToolCalls`, `maxTokens`, `maxWallSecs`, `maxDepth`) and a `PermissionSet`. Whenever a task shards or calls `expand`, child permissions must be a subset of the parent's permissions, child `Quota` is deducted from the parent's remaining budget, and `child.maxDepth < parent.maxDepth`. Budgets can never be inflated out of thin air.
+3. **Monotonic Revision & Epoch Isolation:**
+   Every state mutation supplies an `expected_revision` checked via SQLite single-column CAS. Stale writes or late tool calls from preempted/stopped `Workers` or `Agents` are deterministically rejected by `CoreApi`.
 
-An **Agent** defines how work is executed: Backend, instructions, control-plane tools, and permitted backend bridges. It is an execution definition, not a persisted Run.
+---
 
-A **Task** defines a unit of work and its contract:
+## 3. Pod Namespace & the 6 Declarative Primitives
 
-- A `candidate` Task produces proposed output artifacts.
-- A `review_receipt` Task evaluates one bound candidate and returns exactly one verdict.
+`Agents` never manipulate sibling directories or spawn OS processes directly. Instead, `PodController` manages a dual-layer **Pod Namespace**—a shared `main` baseline plus zero-copy Git `worktrees` per branch—and `Agents` submit declarative intents through `AgentToolGateway`:
 
-A **Node** binds a candidate Task, reviewer, dependencies, and inputs into the Graph. All declared Nodes belong to the Run; recursive expansion can add child work without changing the frozen parent contract.
+| Primitive | Scope | Agent Request | `Scheduler` `Spec` Update | `PodController` Physical Action & `Status` Report |
+| :--- | :--- | :--- | :--- | :--- |
+| **`fork`** | Intra-Pod | Request a new branch from baseline | Registers branch in `Worker.spec.branches` and binds target `Agent` | Provisions an isolated Git `worktree` and reports branch `head_rev` |
+| **`diff`** | Intra-Pod (RO) | Compare `(base, head)` | *(Read-only query; no `Spec` mutation)* | Computes structured Git patch & artifact delta |
+| **`merge`** | Intra-Pod | Authorized `merger` requests merge into `main` | Verifies `routing.mergers` & base revision; writes merge intent | Atomically merges into Pod `main` (runs verifier before sealing; cleanly aborts & reports conflict list on conflict) |
+| **`mention` (`@`)** | Intra-Pod | Send message to `@agent` / `@role` / `@all` | Checks `allowedMentions` routing policy & quota; appends to target `inbox` | Wakes or injects target `Agent` according to 3-tier `Mail` priority |
+| **`expand`** | Vertical Recursion | Propose sub-task decomposition | Verifies `maxDepth`, acyclicity & remaining `Quota`; creates child `Workers`; sets parent `Waiting` | Initializes child Pod Namespaces and starts child `Agent` containers |
+| **`join`** | Vertical Convergence | *(Triggered automatically when children finish)* | Aggregates child outputs per `JoinRule`, posts summary to parent `inbox`, restores parent to `Running` | Resumes parent `Agent` and reclaims completed child Pod processes |
 
-```yaml
-nodes:
-  clean:
-    task_ref: clean-work
-    reviewer_ref: clean-check
-    needs: []
-    inputs:
-      dataset: {run_input: dataset}
-  profile:
-    task_ref: profile-work
-    reviewer_ref: profile-check
-    needs: [clean]
-    inputs:
-      clean: {from: clean}
-```
+Supporting storage primitives (`put_artifact`, `put_memory`, `query_memory`) allow containers to register content-addressed SHA256 outputs and share structured findings across the Run.
 
-The `profile` stage cannot consume an arbitrary draft from `clean`. Its input binding resolves to the accepted `clean` output.
+---
 
-## Worker, execution, and epoch
+## 4. Context Hygiene: Bootstrap Bundle, `Memory Index`, and 3-Tier `Mail`
 
-A **Worker** is the recursive task role responsible for a Node. An **Agent execution** is the complete multi-turn instance that performs that work; it may include model requests, native tools, and session continuation.
+Multi-Agent systems commonly fail from context window bloat. AgentGenome enforces strict context discipline through three mechanisms:
 
-Technical identities such as `worker_id`, `epoch`, and `delivery_key` bind an actual execution to persistent task state. This lets the control plane distinguish a retried delivery, a resumed execution, and a new candidate round, and lets Trace select the correct execution details.
+1. **Minimal Bootstrap Bundle:**
+   When `Adapter` launches an `Agent`, it injects only the Pod goal, the container's exact sandbox/IO contract (`mountBranch`, `pod_peers`, `write_paths`, `io.inputs`, `io.outputs`, `is_merger`, `node_required_outputs`), and the `agents/<name>.md` instructions—never dumping raw upstream transcripts.
+2. **Pull-on-Demand `Memory Index` (`query_memory`):**
+   Conclusions, diffs, and artifact metadata across `Nodes`, `Workers`, and `Agents` are indexed in SQLite. Containers pull specific records via `query_memory` only when needed—**if unqueried, it never enters the context window**.
+3. **First-Principles 3-Tier `Mail` Filtering (`classify_signal`):**
+   Incoming messages are filtered by a single criterion: *"Would ignoring this message right now turn the container's current action into wasted or invalid work?"*
+   - **Tier 1 — Premise Invalidated (`Preempt / Stop`):** Parent Run/Node cancelled, contract rebound, sibling won a `JoinRule::Any` race, or `Quota` exhausted → `PodController` immediately stops the container.
+   - **Tier 2 — Course Correction (`Tool-Boundary Inject`):** Peer merged an interface change, a question was answered, or a new constraint arrived → injected at the next turn/tool boundary as a one-line summary + `Memory Index` ID.
+   - **Tier 3 — Routine Progress (`Silent Index`):** Unrelated sibling progress or intermediate checkpoints → **zero push**, stored silently in `Memory Index`.
 
-The simplest SOP can be **one Node = one Worker = one Agent**. A single model response is only one part of that execution, not proof of completion.
+---
 
-## Candidate, review, and accepted state
+## 5. `Draft` (`not_applied`) vs. `Running` Lifecycle
 
-A Worker publishes artifacts and submits a candidate with a unique `candidate_id`, `round`, and complete artifact references. This records a proposal; it does not complete the Node. The Node remains active and then awaits review rather than becoming an accepted output.
+Before spending tokens or touching external systems, any compiled package can be registered with `DesiredRunState::Draft` (`agentgenome draft <PKG_DIR>`):
 
-The declared parent or Checker inspects the exact candidate and its authorized inputs, then submits a receipt:
-
-- `accept` — the candidate satisfies the declared contract and can be committed as output.
-- `revise` — feedback must be delivered before the Worker continues with a later round.
-- `expand` — work can be decomposed under the Graph's expansion policy and budgets.
-
-A review receipt is bound to the exact candidate and round. A model saying “done” is not a review receipt.
-
-Even an `accept` receipt has one more control-plane step: the Scheduler must persist the Node as `succeeded` with `accepted_candidate_ref`. Only that committed accepted output unlocks dependent Nodes. The [interactive tour](showcase/) compresses this transition into a visual event, but real reports expose the underlying facts.
-
-For deterministic business rules, a trusted program Checker can recompute expected output instead of asking another model for an opinion. Program Checkers are explicit deployment configuration, not arbitrary executable code loaded from a Graph.
-
-## Artifacts
-
-An **Artifact** is immutable content with this identity:
-
-```text
-id = sha256:<digest>
-sha256 + size + media_type + stored bytes
-```
-
-The artifact store verifies content identity when bytes are written and read. Candidates contain complete artifact references, not just local paths. Definitions, Run inputs, feedback, and accepted outputs therefore form a stable chain:
-
-```text
-Graph revision + input hashes + candidate/review receipts + accepted output hashes
-```
-
-Downstream Nodes and human exports consume accepted bytes. A file left in a Worker workspace is not automatically a delivery.
-
-## Scheduling and execution responsibilities
-
-| Component | Responsibility |
-| --- | --- |
-| API | Authentication, permissions, protocol/version checks, transactions, idempotency, and persistence |
-| Scheduler | Dependency advancement, expansion, accepted-state transitions, capacity, and execution binding |
-| Controller | Coordination of execution intents already committed by the Scheduler |
-| Backend | Real Agent or trusted program execution and observation |
-| Trace | Read-only snapshots, events, resources, and execution details over the same service |
-
-The Scheduler does not know what makes an email valid, an audit counter correct, or a lesson useful. Those rules belong to Tasks and Checkers. Backends do not declare their own candidates accepted, and Trace does not become a second scheduler.
-
-## Persistence, pause, and recovery
-
-SQLite stores authoritative state, events, and revisions; the artifact store holds input and output bytes. Runs persist independently of the Teacher conversation.
-
-Pausing a Run, cancelling a Run, and stopping a service are different operations. Restart behavior follows persisted facts, backend capabilities, and declared budgets. It is not a promise to replay arbitrary external side effects safely or reproduce model output byte for byte.
-
-## What acceptance does—and does not—mean
-
-Keep these claims separate:
-
-1. **Candidate submitted** — a Worker proposed exact artifacts.
-2. **Accepted state committed** — the declared review protocol accepted a candidate and the Scheduler persisted it as the Node output.
-3. **Business result independently verified** — post-run checks or human review confirm that the delivered bytes satisfy the real business need.
-
-AgentGenome preserves the evidence connecting these claims. It does not turn a semantic Checker into a universal proof of correctness, and a terminal Run state alone is not a substitute for inspecting the actual receipts and artifacts.
+- **In `Draft` (`not_applied`):** The full `GraphDefinition`, `Node` contracts, `Worker` templates, `Agent` bindings, and mounted scripts are persisted and rendered interactively in `/trace/live`, while `Scheduler` and `PodController` hold execution at zero processes.
+- **On `Apply` (`agentgenome apply <RUN_ID>`):** Concrete input artifacts replace draft placeholders via CAS (`expected_revision`), `DesiredRunState` switches to `Running`, and the watch-driven control loops begin scheduling ready `Nodes` and `Worker` Pods.
+- **Human `startGate`:** Any `Node` declaring `startGate` pauses even in a `Running` Run until an authenticated publisher approves `POST /v1/nodes/{node_id}/approve`, ensuring read-only previews precede external mutations.

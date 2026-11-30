@@ -1,0 +1,8 @@
+{
+  "deterministic_scripts": [
+    "scripts/scan_stale_logs.py"
+  ],
+  "sample_inputs": [
+    "fixtures/log_index_sample.json"
+  ]
+}

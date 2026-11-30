@@ -1,23 +1,9 @@
-# Python environments and build output
-.venv/
-__pycache__/
-*.py[cod]
-*.egg-info/
-build/
-dist/
-.pytest_cache/
-.coverage
-htmlcov/
-# Local editor / agent state and historical workspaces
-.qoder/
-.codex/
-.pi/
-.article/
-.workspace/
-.refactor/
-.architecture-lens/
-# Runtime state, credentials, local exports
+# Rust build artifacts
+/rust/target/
+
+# Runtime state, databases, logs, and local credentials
 .agentgenome/
+.agentgenome-data/
 .data/
 runs/
 *.sqlite
@@ -30,6 +16,21 @@ runs/
 .env.*
 !.env.example
 .DS_Store
+__pycache__/
+*.py[cod]
 
-# Local development specifications and supervision notes
-/specs/
+# Local AI CLI / workspace state and private authoring directories
+.qoder/
+.codex/
+.pi/
+.article/
+.workspace/
+.refactor/
+.refactor-channel/
+.agent-feedback/
+.architecture-lens/
+/AgentGenome-article/
+/AGENTS.md
+/CONVENTIONS.md
+/CURRENT.md
+/STATE.md

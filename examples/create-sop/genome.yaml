@@ -1,0 +1,177 @@
+apiVersion: agentgenome.io/v1
+kind: Genome
+metadata:
+  name: create-sop
+  alias: "创建标准 SOP 流程"
+  version: 0.3.0
+  description: "从原始需求与现成脚本出发 -> 业务规则提取与有向图结构检查 -> 100% 脚本复用与逐条规则反例实测成包 -> 网页草案预览链接"
+spec:
+  runtime:
+    backend: qoder
+    model: dfmodel
+    requireExactModel: true
+  quota:
+    maxProviderCalls: 42
+    maxToolCalls: 110
+    maxTokens: 350000
+    maxWallSecs: 1000
+    maxDepth: 3
+  maxParallelPods: 2
+  io:
+    inputs: [raw_requirement, existing_materials]
+    outputs:
+      artifact_dag_spec: { fromNode: sop_blueprint, key: artifact_dag_spec }
+      package_archive: { fromNode: verified_package, key: package_archive }
+      draft_preview_receipt: { fromNode: draft_preview_receipt, key: draft_preview_receipt }
+  nodes:
+    - id: sop_blueprint
+      alias: "设计蓝图与工件依赖图"
+      dependencies: []
+      inputs:
+        raw_requirement: { fromRunInput: raw_requirement }
+        existing_materials: { fromRunInput: existing_materials }
+      contract:
+        description: "瓶颈工件：锁定唯一终局产物与可复用现成脚本清单 scope_manifest.json，以及自底向上的逆向工件依赖图 artifact_dag.json 与 dag_mermaid.md"
+        requiredOutputs: [scope_manifest, artifact_dag_spec, dag_mermaid]
+        verifier: spec/verify_blueprint.py
+      joinRule: all
+      workers:
+        - id: scope_inventory_pod
+          alias: "盘点现成脚本与锁定单一目标"
+          goal: "检查原始需求是否混杂多件方向相反的事（若有则拆出独立清单），锁定本次唯一终局产物，并盘点可直接放进 mounts/ 复用的现成脚本"
+          dependsOn: []
+          quota:
+            maxProviderCalls: 6
+            maxToolCalls: 15
+            maxTokens: 50000
+            maxWallSecs: 180
+            maxDepth: 2
+          permissions:
+            allowedTools: [merge, put_artifact, put_memory, query_memory]
+            allowShell: false
+            allowExpand: false
+            allowMerge: true
+          routing:
+            entryAgents: [scope_analyst]
+            mergers: [scope_analyst]
+          agents:
+            - name: scope_analyst
+              alias: "目标与原料盘点器"
+              ref: agents/scope-analyst.md
+              mountBranch: main
+        - id: dag_design_pod
+          alias: "逆向推导工件图与极简做法"
+          goal: "从锁定的终局产物往回倒推前置工件直至现有原料，按默认 1 Worker 1 Agent 与脚本优先原则定出内部做法及可读 alias，经只读审查封板"
+          dependsOn: [scope_inventory_pod]
+          quota:
+            maxProviderCalls: 12
+            maxToolCalls: 30
+            maxTokens: 100000
+            maxWallSecs: 260
+            maxDepth: 2
+          permissions:
+            allowedTools: [diff, mention, merge, put_artifact, put_memory, query_memory]
+            allowShell: true
+            allowExpand: false
+            allowMerge: true
+          mounts:
+            - { from: mounts/scripts/validate_dag_spec.py, to: .genome/scripts/validate_dag_spec.py }
+            - { from: mounts/spec/package_rules.json, to: .genome/spec/package_rules.json }
+          routing:
+            entryAgents: [dag_architect]
+            allowedMentions:
+              dag_architect: [dag_auditor]
+              dag_auditor: [dag_architect]
+            mergers: [dag_auditor]
+          agents:
+            - name: dag_architect
+              alias: "工件图设计器"
+              ref: agents/dag-architect.md
+              mountBranch: feat-dag
+            - name: dag_auditor
+              alias: "只读反黑话审查员"
+              ref: agents/dag-auditor.md
+              mountBranch: main
+    - id: verified_package
+      alias: "编译与实测通过的标准包"
+      dependencies: [sop_blueprint]
+      inputs:
+        existing_materials: { fromRunInput: existing_materials }
+        scope_manifest: { fromNode: sop_blueprint, key: scope_manifest }
+        artifact_dag_spec: { fromNode: sop_blueprint, key: artifact_dag_spec }
+        dag_mermaid: { fromNode: sop_blueprint, key: dag_mermaid }
+      contract:
+        description: "核心工件：同目录配套生成完整包文件，通过静态规则编译，且每个 verify_*.py 检查脚本均通过合格样本放行与残缺样本拦截双向实测"
+        requiredOutputs: [package_archive, verify_selftest_report]
+        verifier: spec/verify_package_bundle.py
+      joinRule: all
+      workers:
+        - id: package_build_pod
+          alias: "配套编写包文件并实测检查脚本"
+          goal: "在单一目录内配套写齐 genome.yaml、agents/*.md、spec/verify_*.py、mounts/ 与 tests/，跑通静态检查与检查脚本正反例实测，经只读审查封板"
+          dependsOn: []
+          quota:
+            maxProviderCalls: 16
+            maxToolCalls: 45
+            maxTokens: 140000
+            maxWallSecs: 360
+            maxDepth: 2
+          permissions:
+            allowedTools: [diff, mention, merge, put_artifact, put_memory, query_memory]
+            allowShell: true
+            allowExpand: false
+            allowMerge: true
+          mounts:
+            - { from: mounts/spec/package_rules.json, to: .genome/spec/package_rules.json }
+            - { from: mounts/scripts/check_static_rules.py, to: .genome/scripts/check_static_rules.py }
+            - { from: mounts/scripts/run_verifier_selftest.py, to: .genome/scripts/run_verifier_selftest.py }
+          routing:
+            entryAgents: [pkg_builder]
+            allowedMentions:
+              pkg_builder: [sop_reviewer]
+              sop_reviewer: [pkg_builder]
+            mergers: [sop_reviewer]
+          agents:
+            - name: pkg_builder
+              alias: "标准包与检查脚本编写器"
+              ref: agents/pkg-builder.md
+              mountBranch: feat-pkg
+            - name: sop_reviewer
+              alias: "只读精简审查员"
+              ref: agents/sop-reviewer.md
+              mountBranch: main
+    - id: draft_preview_receipt
+      alias: "实时页面预览回执"
+      dependencies: [verified_package]
+      inputs:
+        package_archive: { fromNode: verified_package, key: package_archive }
+        verify_selftest_report: { fromNode: verified_package, key: verify_selftest_report }
+      contract:
+        description: "终局状态回执：已在预览服务注册为 not_applied 草案且返回可点击 /trace/live 看图地址的回执 JSON"
+        requiredOutputs: [draft_preview_receipt]
+        verifier: spec/verify_draft_receipt.py
+      joinRule: all
+      workers:
+        - id: draft_register_pod
+          alias: "注册草案并输出看图链接"
+          goal: "解压通过编译与实测的标准包，直接注册为 not_applied 草案并核验 /trace/live 页面投影可读"
+          dependsOn: []
+          quota:
+            maxProviderCalls: 6
+            maxToolCalls: 15
+            maxTokens: 50000
+            maxWallSecs: 180
+            maxDepth: 2
+          permissions:
+            allowedTools: [merge, put_artifact, put_memory, query_memory]
+            allowShell: true
+            allowExpand: false
+            allowMerge: true
+          routing:
+            entryAgents: [draft_registrar]
+            mergers: [draft_registrar]
+          agents:
+            - name: draft_registrar
+              alias: "草案注册器"
+              ref: agents/draft-registrar.md
+              mountBranch: main

@@ -1,0 +1,618 @@
+//! `Controller (Kubelet)`: watches `Worker (Pod)` Specs on `CoreApi`, manages Pod
+//! Namespaces / Git Worktrees, drives `AgentRuntime (CRI)` containers, and reports `Status`.
+
+pub mod namespace;
+
+pub use namespace::GitNamespaceManager;
+
+use crate::core::api::CoreApi;
+use crate::core::protocol::cri::{AgentRuntime, ContainerHandle, ContainerStartSpec, TurnInput};
+use crate::core::protocol::entities::{
+    Agent, AgentPhase, AgentStatus, DesiredState, MergeConflict, PendingMergeSpec, Worker,
+    WorkerPhase,
+};
+use crate::core::protocol::model::{Actor, Usage, new_id, now_rfc3339};
+use crate::core::protocol::ports::MergeOutcome;
+use crate::core::protocol::primitives::{AgentBootstrapBundle, MemoryEntry, MemoryQuery};
+use crate::core::protocol::{Error, ErrorCode, Result};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub struct PodController {
+    controller_id: String,
+    api: Arc<CoreApi>,
+    runtimes: BTreeMap<String, Arc<dyn AgentRuntime>>,
+    tool_endpoint: Option<String>,
+}
+
+impl PodController {
+    pub fn new(
+        controller_id: impl Into<String>,
+        api: Arc<CoreApi>,
+        runtimes: BTreeMap<String, Arc<dyn AgentRuntime>>,
+        tool_endpoint: Option<String>,
+    ) -> Self {
+        Self {
+            controller_id: controller_id.into(),
+            api,
+            runtimes,
+            tool_endpoint,
+        }
+    }
+
+    fn actor(&self) -> Actor {
+        Actor::controller(&self.controller_id)
+    }
+
+    fn verify_pod_contract(&self, worker: &Worker, pod_dir: &Path) -> Result<Option<String>> {
+        let shared = pod_dir.join("shared");
+        for agent in self.api.list_agents_by_worker(&worker.meta.id)? {
+            for out_rel in &agent.spec.io_outputs {
+                let f = shared.join(out_rel);
+                let ok = std::fs::metadata(&f).is_ok_and(|m| m.is_file() && m.len() > 0);
+                if !ok {
+                    return Ok(Some(format!(
+                        "agent `{}` missing or empty declared io.output `{out_rel}`",
+                        agent.spec.name
+                    )));
+                }
+            }
+        }
+        let node = self.api.get_node(&worker.spec.node_id)?;
+        let Some(ref vpath) = node.spec.contract.verifier else {
+            return Ok(None);
+        };
+        let script = shared.join(".genome").join(vpath);
+        if !script.is_file() {
+            return Ok(Some(format!(
+                "declared verifier `{vpath}` not found in pod"
+            )));
+        }
+        let out = std::process::Command::new("python3")
+            .arg(&script)
+            .arg(&shared)
+            .current_dir(&shared)
+            .output()?;
+        if out.status.success() {
+            Ok(None)
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let fallback = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok(Some(if err.is_empty() { fallback } else { err }))
+        }
+    }
+
+    pub fn reconcile_run(&self, run_id: &str) -> Result<usize> {
+        let mut touched = 0;
+        for worker in self.api.list_workers_by_run(run_id)? {
+            if worker.spec.controller_id != self.controller_id {
+                continue;
+            }
+            if worker.status.phase.is_terminal() && worker.spec.desired == DesiredState::Stopped {
+                continue;
+            }
+            if self.reconcile_pod(worker)? {
+                touched += 1;
+            }
+        }
+        Ok(touched)
+    }
+
+    pub fn reconcile_pod(&self, worker: Worker) -> Result<bool> {
+        if worker.spec.desired == DesiredState::Stopped {
+            return self.drain_pod(worker);
+        }
+        if !worker.spec.allocated || worker.status.phase.is_terminal() {
+            return Ok(false);
+        }
+        let Some((mut worker, pod_dir)) = self.ensure_pod_ready(worker)? else {
+            return Ok(true);
+        };
+        if let Some(pm) = worker.spec.pending_merge.take() {
+            self.execute_pending_merge(worker, &pod_dir, pm)?;
+            return Ok(true);
+        }
+        self.reconcile_pod_containers(worker, &pod_dir)
+    }
+
+    fn drain_pod(&self, mut worker: Worker) -> Result<bool> {
+        let mut all_stopped = true;
+        for agent in self.api.list_agents_by_worker(&worker.meta.id)? {
+            all_stopped &= self.stop_agent_container(agent)?;
+        }
+        if all_stopped && !worker.status.phase.is_terminal() {
+            let rev = worker.meta.revision;
+            worker.status.phase = WorkerPhase::Stopped;
+            self.api.report_worker_status(
+                &self.actor(),
+                &worker.meta.id,
+                &worker.status,
+                false,
+                rev,
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Initializes Pod workspace, syncs branches, and aligns `Waiting` / `Running` phase + `joined_outputs`.
+    fn ensure_pod_ready(&self, mut worker: Worker) -> Result<Option<(Worker, PathBuf)>> {
+        let rev = worker.meta.revision;
+        if worker.status.namespace_dir.is_none() {
+            let mut raw_inputs = BTreeMap::new();
+            for (k, art) in &worker.spec.inputs {
+                raw_inputs.insert(
+                    k.as_str().to_owned(),
+                    self.api.get_artifact(&self.actor(), art)?,
+                );
+            }
+            let mut raw_mounts = BTreeMap::new();
+            for (rel, art) in &worker.spec.mounts {
+                raw_mounts.insert(
+                    rel.as_str().to_owned(),
+                    self.api.get_artifact(&self.actor(), art)?,
+                );
+            }
+            let (dir, head) =
+                self.api
+                    .namespaces()
+                    .init_pod(&worker.meta.id, &raw_inputs, &raw_mounts)?;
+            worker.status.namespace_dir = Some(dir.to_string_lossy().to_string());
+            worker
+                .status
+                .branch_heads
+                .insert("main".into(), head.as_str().to_owned());
+            worker.status.main_head_rev = head;
+            worker.status.phase = target_active_phase(&worker);
+            let updated = self.api.report_worker_status(
+                &self.actor(),
+                &worker.meta.id,
+                &worker.status,
+                false,
+                rev,
+            )?;
+            let _ = self.reconcile_pod(updated)?;
+            return Ok(None);
+        }
+        let pod_dir = PathBuf::from(worker.status.namespace_dir.as_deref().unwrap_or_default());
+        let mut dirty = sync_pod_spec_into_status(&self.api, &pod_dir, &mut worker)?;
+        let expected_phase = target_active_phase(&worker);
+        if worker.status.phase != expected_phase {
+            worker.status.phase = expected_phase;
+            dirty = true;
+        }
+        if dirty {
+            let updated = self.api.report_worker_status(
+                &self.actor(),
+                &worker.meta.id,
+                &worker.status,
+                false,
+                rev,
+            )?;
+            let _ = self.reconcile_pod(updated)?;
+            return Ok(None);
+        }
+        Ok(Some((worker, pod_dir)))
+    }
+
+    fn execute_pending_merge(
+        &self,
+        mut worker: Worker,
+        pod_dir: &Path,
+        pm: PendingMergeSpec,
+    ) -> Result<()> {
+        let rev = worker.meta.revision;
+        let prev_dst_rev = if pm.target_branch == "main" {
+            worker.status.main_head_rev.as_str().to_owned()
+        } else {
+            worker
+                .status
+                .branch_heads
+                .get(&pm.target_branch)
+                .map(|s| s.as_str().to_owned())
+                .unwrap_or_default()
+        };
+        let outcome = self.api.namespaces().merge_branch(
+            pod_dir,
+            &pm.source_branch,
+            &pm.target_branch,
+            &pm.expected_main_rev,
+            &pm.summary,
+        );
+        match outcome {
+            Ok(MergeOutcome::Merged { new_head_rev }) => {
+                let verify_err = if pm.seal_pod {
+                    self.verify_pod_contract(&worker, pod_dir)?
+                } else {
+                    None
+                };
+                if let Some(reason) = verify_err {
+                    let _ = self.api.namespaces().revert_worktree(
+                        pod_dir,
+                        &pm.target_branch,
+                        &prev_dst_rev,
+                    );
+                    worker.status.merge_conflicts = vec![MergeConflict {
+                        source_branch: pm.source_branch,
+                        target_branch: pm.target_branch,
+                        conflicting_paths: vec![format!("VERIFIER_FAILED: {reason}")],
+                    }];
+                } else {
+                    if pm.target_branch == "main" {
+                        worker.status.main_head_rev = new_head_rev.as_str().to_owned();
+                    }
+                    worker
+                        .status
+                        .branch_heads
+                        .insert(pm.target_branch.as_str().to_owned(), new_head_rev);
+                    worker.status.merge_conflicts.clear();
+                    worker.status.outputs.extend(pm.outputs);
+                    if pm.seal_pod {
+                        worker.status.phase = WorkerPhase::Succeeded;
+                    }
+                    let _ = self.api.put_memory(
+                        &self.actor(),
+                        MemoryEntry {
+                            memory_id: new_id("mem"),
+                            run_id: worker.spec.run_id.as_str().to_owned(),
+                            node_id: worker.spec.node_id.as_str().to_owned(),
+                            worker_id: Some(worker.meta.id.as_str().to_owned()),
+                            agent_id: None,
+                            branch: Some(pm.target_branch),
+                            tag: "pod_merged".into(),
+                            summary: pm.summary,
+                            content_ref: None,
+                            created_at: now_rfc3339(),
+                        },
+                    );
+                }
+            }
+            Ok(MergeOutcome::Conflicted(conflict)) => {
+                worker.status.merge_conflicts = vec![conflict];
+            }
+            Err(err) if err.code == ErrorCode::RevisionConflict => {
+                worker.status.merge_conflicts = vec![MergeConflict {
+                    source_branch: pm.source_branch,
+                    target_branch: pm.target_branch,
+                    conflicting_paths: vec![format!("HEAD_MOVED: {}", err.message)],
+                }];
+            }
+            Err(err) => {
+                worker.status.phase = WorkerPhase::Failed;
+                worker.status.failure_reason = Some(err.message);
+            }
+        }
+        self.api
+            .report_worker_status(&self.actor(), &worker.meta.id, &worker.status, true, rev)?;
+        Ok(())
+    }
+
+    fn reconcile_pod_containers(&self, mut worker: Worker, pod_dir: &Path) -> Result<bool> {
+        let agents = self.api.list_agents_by_worker(&worker.meta.id)?;
+        let peers: Vec<String> = agents
+            .iter()
+            .map(|a| a.spec.name.as_str().to_owned())
+            .collect();
+        let mut total_usage = Usage::default();
+        let mut any_failed = None;
+        for agent in agents {
+            let latest = self.reconcile_agent(&worker, pod_dir, &peers, agent)?;
+            total_usage.accumulate(&latest.status.usage);
+            if latest.status.phase == AgentPhase::Failed {
+                any_failed = Some(
+                    latest
+                        .status
+                        .last_error
+                        .unwrap_or_else(|| "agent failed".into()),
+                );
+            }
+        }
+        if any_failed.is_none() && worker.spec.pod_quota.is_exhausted_by(&total_usage) {
+            for agent in self.api.list_agents_by_worker(&worker.meta.id)? {
+                let _ = self.stop_agent_container(agent)?;
+            }
+            any_failed = Some("pod quota exhausted".into());
+        }
+        let mut changed = false;
+        if worker.status.used_quota != total_usage {
+            worker.status.used_quota = total_usage;
+            changed = true;
+        }
+        if let Some(err) = any_failed
+            && !worker.status.phase.is_terminal()
+        {
+            worker.status.phase = WorkerPhase::Failed;
+            worker.status.failure_reason = Some(err);
+            changed = true;
+        }
+        if changed {
+            let rev = worker.meta.revision;
+            self.api.report_worker_status(
+                &self.actor(),
+                &worker.meta.id,
+                &worker.status,
+                false,
+                rev,
+            )?;
+        }
+        Ok(changed)
+    }
+
+    fn stop_agent_container(&self, mut agent: Agent) -> Result<bool> {
+        if agent.status.phase.is_stopped() {
+            return Ok(true);
+        }
+        let Some(rt) = self.runtimes.get(&agent.spec.backend_ref) else {
+            return Ok(true);
+        };
+        let handle = ContainerHandle {
+            agent_id: agent.meta.id.as_str().to_owned(),
+            backend_ref: agent.spec.backend_ref.as_str().to_owned(),
+            worktree_path: agent
+                .status
+                .worktree_path
+                .as_deref()
+                .unwrap_or_default()
+                .to_owned(),
+            session_ref: agent.status.session_ref.as_deref().map(str::to_owned),
+            pid: agent.status.pid,
+        };
+        let _ = rt.stop(&handle, &format!("stop:{}", agent.meta.id));
+        let obs = rt.observe(&handle)?;
+        let rev = agent.meta.revision;
+        agent.status.phase = obs.phase;
+        let updated =
+            self.api
+                .report_agent_status(&self.actor(), &agent.meta.id, &agent.status, rev)?;
+        Ok(updated.status.phase.is_stopped())
+    }
+
+    fn reconcile_agent(
+        &self,
+        worker: &Worker,
+        pod_dir: &Path,
+        peers: &[String],
+        mut agent: Agent,
+    ) -> Result<Agent> {
+        if agent.spec.desired == DesiredState::Stopped {
+            if !agent.status.phase.is_stopped() {
+                let aid = agent.meta.id.as_str().to_owned();
+                let _ = self.stop_agent_container(agent)?;
+                return self.api.get_agent(&aid);
+            }
+            return Ok(agent);
+        }
+        let rt = self.runtimes.get(&agent.spec.backend_ref).ok_or_else(|| {
+            Error::new(
+                ErrorCode::CapabilityUnsupported,
+                format!("no runtime registered for `{}`", agent.spec.backend_ref),
+            )
+        })?;
+        let (wt_path, _) = self.api.namespaces().ensure_branch(
+            pod_dir,
+            &agent.spec.mount_branch,
+            &worker.status.main_head_rev,
+        )?;
+        if let Some(missing) = missing_agent_input(&wt_path, &agent.spec.io_inputs) {
+            let rev = agent.meta.revision;
+            agent.status.phase = AgentPhase::Failed;
+            agent.status.last_error = Some(format!("missing required io.input `{missing}`"));
+            return self
+                .api
+                .report_agent_status(&self.actor(), &agent.meta.id, &agent.status, rev);
+        }
+        let start_spec = self.build_start_spec(worker, &agent, &wt_path, peers)?;
+        let handle = rt.start(&start_spec)?;
+        let delivered_seq = deliver_pending_mail(rt.as_ref(), &handle, &agent)?;
+        let mut obs = rt.observe(&handle)?;
+        if let Some(violated) = check_write_sandbox(
+            self.api.namespaces().as_ref(),
+            pod_dir,
+            &agent.spec.mount_branch,
+            &worker.status.main_head_rev,
+            &agent.spec.write_paths,
+        )? {
+            let _ = self.api.namespaces().revert_worktree(
+                pod_dir,
+                &agent.spec.mount_branch,
+                &worker.status.main_head_rev,
+            );
+            obs.phase = AgentPhase::Failed;
+            obs.error = Some(format!("sandbox write_paths violation: `{violated}`"));
+        } else {
+            let _ = self
+                .api
+                .namespaces()
+                .sync_branch_head(pod_dir, &agent.spec.mount_branch);
+        }
+        let next_status = AgentStatus {
+            phase: obs.phase,
+            worktree_path: Some(handle.worktree_path),
+            session_ref: obs.session_ref,
+            pid: obs.pid,
+            delivered_seq,
+            usage: obs.usage,
+            last_summary: obs.summary,
+            last_error: obs.error,
+        };
+        if next_status == agent.status {
+            return Ok(agent);
+        }
+        let rev = agent.meta.revision;
+        agent.status = next_status;
+        self.api
+            .report_agent_status(&self.actor(), &agent.meta.id, &agent.status, rev)
+    }
+
+    fn build_start_spec(
+        &self,
+        worker: &Worker,
+        agent: &Agent,
+        wt_path: &Path,
+        peers: &[String],
+    ) -> Result<ContainerStartSpec> {
+        let wt_str = wt_path.to_string_lossy().to_string();
+        let node = self.api.get_node(&worker.spec.node_id)?;
+        let mergers = &worker.spec.routing.mergers;
+        let is_merger = mergers.is_empty()
+            || mergers.contains(&agent.spec.name)
+            || mergers.contains(&agent.spec.role);
+        let memory_map = self.api.query_memory(&MemoryQuery {
+            run_id: worker.spec.run_id.as_str().to_owned(),
+            node_id: Some(worker.spec.node_id.as_str().to_owned()),
+            worker_id: None,
+            tag: None,
+            keyword: None,
+            limit: 16,
+        })?;
+        let copy_strs =
+            |v: &[String]| -> Vec<String> { v.iter().map(|s| s.as_str().to_owned()).collect() };
+        Ok(ContainerStartSpec {
+            run_id: agent.spec.run_id.as_str().to_owned(),
+            node_id: agent.spec.node_id.as_str().to_owned(),
+            worker_id: agent.spec.worker_id.as_str().to_owned(),
+            agent_id: agent.meta.id.as_str().to_owned(),
+            agent_ref: agent.spec.agent_ref.as_str().to_owned(),
+            model: agent.spec.model.as_deref().map(str::to_owned),
+            instructions: agent.spec.instructions.as_str().to_owned(),
+            worktree_path: wt_str.as_str().to_owned(),
+            host_tools: copy_strs(&agent.spec.host_tools),
+            granted_tools: copy_strs(&agent.spec.granted_tools),
+            bootstrap: AgentBootstrapBundle {
+                run_id: worker.spec.run_id.as_str().to_owned(),
+                node_id: worker.spec.node_id.as_str().to_owned(),
+                worker_id: worker.meta.id.as_str().to_owned(),
+                agent_id: agent.meta.id.as_str().to_owned(),
+                worker_goal: worker.spec.goal.as_str().to_owned(),
+                mount_branch: agent.spec.mount_branch.as_str().to_owned(),
+                worktree_path: wt_str,
+                pod_peers: peers.to_vec(),
+                io_inputs: copy_strs(&agent.spec.io_inputs),
+                io_outputs: copy_strs(&agent.spec.io_outputs),
+                write_paths: copy_strs(&agent.spec.write_paths),
+                is_merger,
+                node_required_outputs: node
+                    .spec
+                    .contract
+                    .required_outputs
+                    .iter()
+                    .map(|s| s.as_str().to_owned())
+                    .collect(),
+                memory_map,
+            },
+            tool_endpoint: self.tool_endpoint.as_deref().map(str::to_owned),
+            tool_token: Some(format!(
+                "agent:{}:{}:{}",
+                worker.spec.run_id, worker.meta.id, agent.meta.id
+            )),
+        })
+    }
+}
+
+fn target_active_phase(worker: &Worker) -> WorkerPhase {
+    if worker.spec.awaiting_children {
+        WorkerPhase::Waiting
+    } else {
+        WorkerPhase::Running
+    }
+}
+
+fn sync_pod_spec_into_status(api: &CoreApi, pod_dir: &Path, worker: &mut Worker) -> Result<bool> {
+    let mut dirty = false;
+    for (bname, bspec) in &worker.spec.branches {
+        if !worker.status.branch_heads.contains_key(bname) {
+            let (_, head) = api
+                .namespaces()
+                .ensure_branch(pod_dir, bname, &bspec.base_rev)?;
+            worker
+                .status
+                .branch_heads
+                .insert(bname.as_str().to_owned(), head);
+            dirty = true;
+        }
+    }
+    for (k, art) in &worker.spec.joined_outputs {
+        if worker.status.outputs.get(k) != Some(art) {
+            worker
+                .status
+                .outputs
+                .insert(k.as_str().to_owned(), art.clone());
+            dirty = true;
+        }
+    }
+    Ok(dirty)
+}
+
+fn deliver_pending_mail(
+    rt: &dyn AgentRuntime,
+    handle: &ContainerHandle,
+    agent: &Agent,
+) -> Result<u64> {
+    let mut delivered_seq = agent.status.delivered_seq;
+    let pending: Vec<_> = agent
+        .spec
+        .inbox
+        .iter()
+        .filter(|m| m.seq > delivered_seq)
+        .cloned()
+        .collect();
+    if pending.is_empty() {
+        return Ok(delivered_seq);
+    }
+    let max_seq = pending.iter().map(|m| m.seq).max().unwrap_or(delivered_seq);
+    match rt.deliver(
+        handle,
+        &TurnInput {
+            delivery_seq: max_seq,
+            messages: pending,
+        },
+    ) {
+        Ok(receipt) if receipt.accepted => {
+            delivered_seq = max_seq;
+            Ok(delivered_seq)
+        }
+        Ok(_) => Ok(delivered_seq),
+        // Defer boundary mail when container turn is actively executing (`InjectAtBoundary`).
+        Err(err) if err.code == ErrorCode::Busy => Ok(delivered_seq),
+        Err(err) => Err(err),
+    }
+}
+
+fn missing_agent_input(wt_path: &Path, io_inputs: &[String]) -> Option<String> {
+    io_inputs
+        .iter()
+        .find(|rel| !wt_path.join(rel).exists())
+        .map(|s| s.as_str().to_owned())
+}
+
+fn check_write_sandbox(
+    ns: &dyn crate::core::protocol::ports::NamespaceManager,
+    pod_dir: &Path,
+    branch: &str,
+    base_rev: &str,
+    write_paths: &[String],
+) -> Result<Option<String>> {
+    let changed = ns.changed_paths(pod_dir, branch, base_rev)?;
+    for path in changed {
+        if path.starts_with(".genome/") || !matches_write_allowlist(&path, write_paths) {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+fn matches_write_allowlist(path: &str, allow: &[String]) -> bool {
+    if allow.is_empty() {
+        return false;
+    }
+    allow.iter().any(|pat| {
+        if pat == "*" || pat == "**" {
+            true
+        } else if let Some(prefix) = pat.strip_suffix("/**") {
+            path == prefix || path.starts_with(&format!("{prefix}/"))
+        } else {
+            path == pat
+        }
+    })
+}

@@ -1,0 +1,217 @@
+//! Official Core remote HTTP SDK (`CoreClient`) used by `teacher/` and `cli/`.
+
+use crate::core::protocol::entities::{DesiredRunState, Run};
+use crate::core::protocol::graph::GraphDefinition;
+use crate::core::protocol::model::ArtifactRef;
+use crate::core::protocol::primitives::DomainEvent;
+use crate::core::protocol::{Error, ErrorCode, Result};
+use crate::core::server::{CreateRunRequest, RunDesiredRequest, UploadArtifactRequest};
+use crate::core::tools::{AgentToolCall, AgentToolOutput};
+use base64::Engine as _;
+use reqwest::header::AUTHORIZATION;
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+#[derive(Clone)]
+pub struct CoreClient {
+    endpoint: String,
+    token: String,
+    http: reqwest::Client,
+}
+
+impl CoreClient {
+    pub fn new(
+        endpoint: impl Into<String>,
+        token: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(timeout)
+            .build()
+            .map_err(|e| Error::new(ErrorCode::Io, e.to_string()))?;
+        Ok(Self {
+            endpoint: endpoint.into().trim_end_matches('/').to_string(),
+            token: token.into(),
+            http,
+        })
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    fn bearer(&self) -> String {
+        format!("Bearer {}", self.token)
+    }
+
+    pub async fn health(&self) -> Result<bool> {
+        let resp = self
+            .http
+            .get(format!("{}/healthz", self.endpoint))
+            .send()
+            .await
+            .map_err(|e| Error::new(ErrorCode::BackendUnavailable, e.to_string()))?;
+        Ok(resp.status().is_success())
+    }
+
+    pub async fn put_artifact(&self, bytes: &[u8], media_type: &str) -> Result<ArtifactRef> {
+        let req = UploadArtifactRequest {
+            media_type: media_type.to_string(),
+            content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        };
+        let resp = self
+            .http
+            .post(format!("{}/v1/artifacts", self.endpoint))
+            .header(AUTHORIZATION, self.bearer())
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| Error::new(ErrorCode::Io, e.to_string()))?;
+        decode_response(resp).await
+    }
+
+    pub async fn create_run(
+        &self,
+        graph: GraphDefinition,
+        inputs: BTreeMap<String, ArtifactRef>,
+        request_id: &str,
+    ) -> Result<Run> {
+        self.submit_run(graph, inputs, false, request_id).await
+    }
+
+    pub async fn create_draft_run(
+        &self,
+        graph: GraphDefinition,
+        inputs: BTreeMap<String, ArtifactRef>,
+        request_id: &str,
+    ) -> Result<Run> {
+        self.submit_run(graph, inputs, true, request_id).await
+    }
+
+    async fn submit_run(
+        &self,
+        graph: GraphDefinition,
+        inputs: BTreeMap<String, ArtifactRef>,
+        draft: bool,
+        request_id: &str,
+    ) -> Result<Run> {
+        let req = CreateRunRequest {
+            graph,
+            inputs,
+            draft,
+            request_id: request_id.to_string(),
+        };
+        let resp = self
+            .http
+            .post(format!("{}/v1/runs", self.endpoint))
+            .header(AUTHORIZATION, self.bearer())
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| Error::new(ErrorCode::Io, e.to_string()))?;
+        decode_response(resp).await
+    }
+
+    pub async fn set_run_desired(
+        &self,
+        run_id: &str,
+        desired: DesiredRunState,
+        expected_revision: u64,
+    ) -> Result<Run> {
+        self.set_run_desired_with_inputs(run_id, desired, None, expected_revision)
+            .await
+    }
+
+    pub async fn set_run_desired_with_inputs(
+        &self,
+        run_id: &str,
+        desired: DesiredRunState,
+        inputs: Option<BTreeMap<String, ArtifactRef>>,
+        expected_revision: u64,
+    ) -> Result<Run> {
+        let req = RunDesiredRequest {
+            desired,
+            inputs,
+            expected_revision,
+        };
+        let resp = self
+            .http
+            .post(format!("{}/v1/runs/{run_id}/desired", self.endpoint))
+            .header(AUTHORIZATION, self.bearer())
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| Error::new(ErrorCode::Io, e.to_string()))?;
+        decode_response(resp).await
+    }
+
+    pub async fn get_run(&self, run_id: &str) -> Result<Run> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/runs/{run_id}", self.endpoint))
+            .header(AUTHORIZATION, self.bearer())
+            .send()
+            .await
+            .map_err(|e| Error::new(ErrorCode::Io, e.to_string()))?;
+        decode_response(resp).await
+    }
+
+    pub async fn list_runs(&self) -> Result<Vec<Run>> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/runs", self.endpoint))
+            .header(AUTHORIZATION, self.bearer())
+            .send()
+            .await
+            .map_err(|e| Error::new(ErrorCode::Io, e.to_string()))?;
+        decode_response(resp).await
+    }
+
+    pub async fn watch_events(
+        &self,
+        run_id: Option<&str>,
+        after_seq: u64,
+    ) -> Result<Vec<DomainEvent>> {
+        let mut url = format!("{}/v1/events?after_seq={after_seq}", self.endpoint);
+        if let Some(rid) = run_id {
+            url.push_str(&format!("&run_id={rid}"));
+        }
+        let resp = self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, self.bearer())
+            .send()
+            .await
+            .map_err(|e| Error::new(ErrorCode::Io, e.to_string()))?;
+        decode_response(resp).await
+    }
+
+    pub async fn call_agent_tool(&self, call: &AgentToolCall) -> Result<AgentToolOutput> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/agent/tool", self.endpoint))
+            .header(AUTHORIZATION, self.bearer())
+            .json(call)
+            .send()
+            .await
+            .map_err(|e| Error::new(ErrorCode::Io, e.to_string()))?;
+        decode_response(resp).await
+    }
+}
+
+async fn decode_response<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
+    let ok = resp.status().is_success();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| Error::new(ErrorCode::Io, e.to_string()))?;
+    if ok {
+        serde_json::from_str(&text).map_err(|e| Error::internal(format!("decode ok body: {e}")))
+    } else {
+        serde_json::from_str::<Error>(&text).map_or_else(
+            |_| Err(Error::internal(format!("remote error: {text}"))),
+            Err,
+        )
+    }
+}

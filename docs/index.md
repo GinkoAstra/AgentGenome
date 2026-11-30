@@ -1,35 +1,25 @@
-# AgentGenome documentation
+# AgentGenome Documentation
 
-AgentGenome is a persistent control plane for versioned, review-gated Agent workflows. Start with the path that matches what you want to do.
+AgentGenome is a Kubernetes-inspired Rust control plane and execution runtime for turning confirmed Standard Operating Procedures (SOPs) into declarative, verified, multi-container Agent workflows (`Node -> Worker Pod -> Agent Container`).
 
-## Learn
+Choose the guide that matches what you want to do.
 
-- [Project README](../README.md) — value, features, installation, backends, architecture, and boundaries.
-- [中文说明](../README.zh-CN.md) — 项目目标、完整安装说明、使用流程与能力边界。
-- [Core concepts](concepts.md) — Graphs, Runs, Tasks, Workers, candidates, reviews, artifacts, and Trace.
-- [Interactive tour](showcase/) — a scripted browser walkthrough of candidate acceptance and revision.
+## Start and Operate
 
-## Install and use
+- **[Project README](../README.md)** — Overview, problem statement, quickstart, standard packages, architecture, and operational boundaries.
+- **[Quickstart](quickstart.md)** — Build the native Rust binary, run zero-token static compilation, preview a `not_applied` draft in `/trace/live`, apply real inputs, and approve human `startGate` checkpoints.
+- **[Live Web Trace (`trace.md`)](trace.md)** — Inspect the three-layer interactive SVG artifact DAG (`LR` forward synthesis / `BT` backward provenance), stage `Worker` graphs, Pod branch routing, and read-only HTTP endpoints.
+- **[Interactive Product Tour](showcase/)** — A dependency-free static browser walkthrough using scripted data (no runtime or model credentials required).
 
-- [Quickstart](quickstart.md) — build the Rust Core, run the cleaning SOP, inspect Trace, and publish a new revision.
-- [Local installation](local-install.md) — native Core and managed-service installation details.
-- [Pi integration](pi-extension.md) — slash commands, lifecycle, terminal panel, and troubleshooting.
-- [CLI and MCP access](client-access.md) — supported hosts, activation, and verification scope.
-- [Trace terminal and browser views](trace.md) — read-only observation and credential boundaries.
-- [Trace UI](trace-ui.md) — stages, status, themes, and keyboard controls.
+## Domain Model and Authoring
 
-## Author a workflow
+- **[Core Concepts](concepts.md)** — Deep dive into `Run`, `Node` (Service), `Worker` (Pod + Git worktrees), `Agent` (Container CRI), `Spec`/`Status` CAS isolation, quota conservation, the 6 declarative primitives (`fork`, `diff`, `merge`, `mention`, `expand`, `join`), 3-tier `Mail` filtering, and `Memory Index`.
+- **[Package Specification & `create-sop` Guide](package-spec.md)** — Authoritative reference for `agentgenome.io/v1` packages (`genome.yaml`, stateless `agents/*.md`, `spec/verify_*.py`, `mounts/`, `tests/`), the 6 static `Compiler` admission gates, and the 4-step retrosynthetic `create-sop` v0.3.0 workflow (`mutation_score == 1.0`).
+- **[Standard Package Reference](../examples/README.md)** — Overview of the built-in `create-sop` (`agentgenome.io/v1`) meta-SOP package.
 
-- [Graph /2 protocol](../rust/assets/teacher/sop-guide.md) — authoritative fields and runtime protocol distributed with the Core.
-- [SOP template](../rust/assets/teacher/sop-template.yaml) — a starting point for a complete Graph.
-- [Worker tools and execution boundaries](worker-commands.md) — native CLI permissions, explicit `run_command` grants, and limitations.
-- [Example catalog](../examples/README.md) — choose a business example, protocol fixture, or human-confirmation flow.
-- [Detailed example guide](../examples/agent-workflow/README.md) — exact inputs, trusted program setup, expected outputs, and operations.
+## Architecture and Contributing
 
-## Understand and contribute
-
-- [Architecture](architecture.md) — processes, components, persistence, and execution responsibilities.
-- [Contributing](../CONTRIBUTING.md) — development setup, verification, and contribution expectations.
-- [Showcase source](showcase/README.md) — local preview, static boundaries, tests, and GitHub Pages publication.
-
-The interactive showcase is deliberately separate from the runtime. Only the HTTP/MCP API and real examples execute AgentGenome workflows; the static page neither persists a Run nor proves business acceptance.
+- **[Control Plane & Data Plane Architecture](architecture.md)** — The 6-module hexagonal runtime (`core` out-degree = 0), Pod Namespace dual-layer Git worktrees, watch-driven `Scheduler` and `PodController` loops, and unified `Adapter` CRI (`AgentEvent` IR).
+- **[Module-to-Interface Map](module-interface-map.md)** — Exact `rust/src/` physical layout, star-shaped dependency graph, and `Trait`/`Struct` contracts across L0/L1/L2.
+- **[Contributing Guide](../CONTRIBUTING.md)** — Build requirements, verification gates, and engineering invariants.
+- **[Changelog](../CHANGELOG.md)** — Release history and notable runtime changes.

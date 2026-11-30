@@ -1,0 +1,60 @@
+{
+  "apiVersion": "agentgenome.io/v1",
+  "agent_frontmatter_fields": ["name", "alias", "role", "host_tools", "primitives", "write_paths", "io"],
+  "scope_manifest_schema": {
+    "required_fields": [
+      "package_name",
+      "package_alias",
+      "target_artifact",
+      "starting_materials",
+      "reusable_scripts",
+      "hard_rules",
+      "has_external_side_effect",
+      "deferred_split_packages"
+    ],
+    "hard_rule_item_fields": ["id", "rule"]
+  },
+  "artifact_dag_schema": {
+    "required_top_fields": ["target_artifact", "starting_materials", "nodes", "key_bottlenecks", "tracer_bullet_path"],
+    "required_node_fields": [
+      "id",
+      "alias",
+      "artifact_noun",
+      "dependencies",
+      "split_reason",
+      "side_effect_level",
+      "enforced_rules",
+      "workers"
+    ],
+    "optional_node_fields": ["has_start_gate", "multi_worker_reason"],
+    "worker_item_fields": ["id", "alias", "mounts", "dependsOn"],
+    "valid_side_effect_levels": ["read_only", "local_write", "external_mutation"],
+    "conditional_node_fields": {
+      "multi_worker_reason": "required when len(workers) > 1"
+    }
+  },
+  "node_split_criteria": [
+    "key_bottleneck",
+    "side_effect_boundary",
+    "human_gate",
+    "target_artifact"
+  ],
+  "banned_fuzzy_verbs": [
+    "调研",
+    "优化",
+    "处理",
+    "分析",
+    "执行",
+    "research",
+    "optimize",
+    "process",
+    "handle"
+  ],
+  "deterministic_quality_gates": [
+    "acyclic_node_and_worker_dags",
+    "zero_redundant_linear_node_splits",
+    "external_mutation_requires_upstream_readonly_or_start_gate",
+    "reusable_scripts_mount_and_call_rate_equals_100_percent",
+    "all_hard_rules_covered_and_killed_by_per_rule_mutation_selftests"
+  ]
+}

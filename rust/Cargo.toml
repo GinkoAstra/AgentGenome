@@ -1,0 +1,28 @@
+[package]
+name = "agentgenome"
+version = "0.2.1-dev"
+edition = "2024"
+license = "MIT"
+description = "Hexagonal Agent workflow runtime (Node Service -> Worker Pod -> Agent Container)"
+
+[lib]
+name = "agentgenome"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agentgenome"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+rusqlite = { version = "0.41", features = ["bundled", "backup"] }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tokio = { version = "=1.53.1", features = ["rt-multi-thread", "net", "sync", "time", "signal", "io-std", "io-util"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "stream"] }
+libc = "=0.2.191"
+tempfile = "3"

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>AgentGenome · Live Workflow Trace</title>
+<link rel="stylesheet" href="/trace/live.css">
+</head>
+<body>
+<div class="hs">
+  <header class="hs-topbar">
+    <div class="hs-brand">
+      <span class="hs-brand-dot"></span>
+      <span class="hs-h">AgentGenome</span>
+      <span class="hs-brand-sub">Live Trace</span>
+    </div>
+    <div class="hs-bar">
+      <label class="hs-ctl">Run <select id="live-runs"><option value="">Loading…</option></select></label>
+      <button class="hs-btn" id="live-refresh" type="button">刷新</button>
+      <button class="hs-btn" id="hsFollow" type="button">跟随:开</button>
+      <span id="live-status" class="live-status">连接中…</span>
+    </div>
+    <div class="hs-metrics-strip">
+      <span class="hs-stat">阶段 <b id="hsDone" class="ok">0/0</b></span>
+      <span class="hs-stat">耗时 <b id="hsClock">0s</b></span>
+      <span class="hs-stat hs-status-pill"><b id="hsRun">pending</b></span>
+    </div>
+  </header>
+  <div class="hs-term">
+    <div class="hs-thead">
+      <span class="hs-zone-tag">RUN</span>
+      <b id="hsCombo">—</b>
+      <span class="dim" id="hsComboSub"></span>
+      <span class="st" id="hsPhaseInfo"></span>
+    </div>
+    <div class="hs-body" id="hsBody"><div class="live-hint">加载中…</div></div>
+  </div>
+</div>
+<script type="module" src="/trace/live.mjs"></script>
+</body></html>

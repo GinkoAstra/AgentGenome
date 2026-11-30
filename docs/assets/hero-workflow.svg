@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 330" width="100%" role="img" aria-label="AgentGenome Workflow: From raw requirement to verified delivery">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b101b"/>
+      <stop offset="100%" stop-color="#131c2e"/>
+    </linearGradient>
+    <linearGradient id="cardGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#192338"/>
+      <stop offset="100%" stop-color="#121a2b"/>
+    </linearGradient>
+    <linearGradient id="accentBlue" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="4" y="4" width="1192" height="322" rx="18" fill="url(#bgGrad)" stroke="#26334d" stroke-width="1.5"/>
+
+  <!-- Top Eyebrow -->
+  <text x="44" y="44" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="13" font-weight="600" letter-spacing="1.4">HOW AGENTGENOME TURNS SOPS INTO TRUSTED DELIVERABLES</text>
+  <rect x="972" y="25" width="184" height="26" rx="13" fill="#0f2922" stroke="#10b981" stroke-width="1"/>
+  <text x="1064" y="42" text-anchor="middle" fill="#34d399" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="12" font-weight="600">Proof Over "Done"</text>
+
+  <!-- Step 1 -->
+  <g transform="translate(40, 72)">
+    <rect width="252" height="214" rx="14" fill="url(#cardGrad)" stroke="#2d3d5c" stroke-width="1.2"/>
+    <rect x="18" y="18" width="94" height="24" rx="6" fill="#172554"/>
+    <text x="65" y="34" text-anchor="middle" fill="#60a5fa" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="11.5" font-weight="700">01 · PACKAGE</text>
+    <text x="18" y="68" fill="#f8fafc" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="17" font-weight="700">Capture SOP Once</text>
+    <text x="18" y="95" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="13">Feed plain-English rules and</text>
+    <text x="18" y="114" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="13">existing scripts into create-sop</text>
+    <text x="18" y="133" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="13">to generate a reusable workflow.</text>
+    <rect x="18" y="158" width="216" height="36" rx="8" fill="#0d1321" stroke="#23304a"/>
+    <text x="126" y="180" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">Rules + Scripts → SOP</text>
+  </g>
+
+  <!-- Connector 1 -> 2 -->
+  <line x1="298" y1="179" x2="326" y2="179" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Step 2 -->
+  <g transform="translate(334, 72)">
+    <rect width="252" height="214" rx="14" fill="url(#cardGrad)" stroke="#0ea5e9" stroke-opacity="0.55" stroke-width="1.2"/>
+    <rect x="18" y="18" width="118" height="24" rx="6" fill="#082f49"/>
+    <text x="77" y="34" text-anchor="middle" fill="#38bdf8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="11.5" font-weight="700">02 · 0-TOKEN DRAFT</text>
+    <text x="18" y="68" fill="#f8fafc" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="17" font-weight="700">Preview Visually</text>
+    <text x="18" y="95" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="13">Inspect the full dependency graph,</text>
+    <text x="18" y="114" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="13">agent prompts, and check scripts</text>
+    <text x="18" y="133" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="13">in your browser before spending $0.</text>
+    <rect x="18" y="158" width="216" height="36" rx="8" fill="#0d1321" stroke="#1e3a5f"/>
+    <text x="126" y="180" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">agentgenome draft → Web UI</text>
+  </g>
+
+  <!-- Connector 2 -> 3 -->
+  <line x1="592" y1="179" x2="620" y2="179" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Step 3 -->
+  <g transform="translate(628, 72)">
+    <rect width="252" height="214" rx="14" fill="url(#cardGrad)" stroke="#f59e0b" stroke-opacity="0.55" stroke-width="1.2"/>
+    <rect x="18" y="18" width="118" height="24" rx="6" fill="#3b2506"/>
+    <text x="77" y="34" text-anchor="middle" fill="#fbbf24" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="11.5" font-weight="700">03 · HUMAN GATE</text>
+    <text x="18" y="68" fill="#f8fafc" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="17" font-weight="700">Pause Before Risk</text>
+    <text x="18" y="95" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="13">Run read-only audits first, then</text>
+    <text x="18" y="114" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="13">automatically hold for approval</text>
+    <text x="18" y="133" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="13">before touching configs or remotes.</text>
+    <rect x="18" y="158" width="216" height="36" rx="8" fill="#0d1321" stroke="#4d350c"/>
+    <text x="126" y="180" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">⏸ Audit OK → You Approve</text>
+  </g>
+
+  <!-- Connector 3 -> 4 -->
+  <line x1="886" y1="179" x2="914" y2="179" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Step 4 -->
+  <g transform="translate(922, 72)">
+    <rect width="238" height="214" rx="14" fill="url(#cardGrad)" stroke="#10b981" stroke-opacity="0.65" stroke-width="1.2"/>
+    <rect x="18" y="18" width="116" height="24" rx="6" fill="#062e22"/>
+    <text x="76" y="34" text-anchor="middle" fill="#34d399" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="11.5" font-weight="700">04 · AUTO VERIFY</text>
+    <text x="18" y="68" fill="#f8fafc" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="17" font-weight="700">Deliver With Proof</text>
+    <text x="18" y="95" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="13">Isolated branches, independent</text>
+    <text x="18" y="114" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="13">read-only review, and runnable</text>
+    <text x="18" y="133" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="13">check scripts gate every output.</text>
+    <rect x="18" y="158" width="202" height="36" rx="8" fill="#0d1321" stroke="#114232"/>
+    <text x="119" y="180" text-anchor="middle" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">✔ Check Pass / Auto Rollback</text>
+  </g>
+</svg>

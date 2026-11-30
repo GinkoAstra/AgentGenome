@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 286" width="100%" role="img" aria-label="Comparison: Ad-hoc Chat Prompting vs AgentGenome Verified Workflows">
+  <defs>
+    <linearGradient id="leftBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1a1118"/>
+      <stop offset="100%" stop-color="#131622"/>
+    </linearGradient>
+    <linearGradient id="rightBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d1f22"/>
+      <stop offset="100%" stop-color="#111a2d"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Left Panel: Ad-hoc Chat Agents -->
+  <g transform="translate(4, 4)">
+    <rect width="582" height="278" rx="16" fill="url(#leftBg)" stroke="#4c1d2e" stroke-width="1.4"/>
+    <rect x="26" y="24" width="218" height="26" rx="13" fill="#3b1220"/>
+    <text x="135" y="41" text-anchor="middle" fill="#fda4af" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="12" font-weight="700">WITHOUT AGENTGENOME · AD-HOC CHAT</text>
+
+    <g transform="translate(28, 74)" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif">
+      <text x="0" y="18" fill="#fb7185" font-size="16" font-weight="700">✕  "All done!" — with subtle bugs or missing files</text>
+      <text x="26" y="40" fill="#94a3b8" font-size="13">Natural-language claims are treated as completion without runnable checks.</text>
+
+      <text x="0" y="80" fill="#fb7185" font-size="16" font-weight="700">✕  Re-explaining the same 10-step SOP every time</text>
+      <text x="26" y="102" fill="#94a3b8" font-size="13">Rules live inside long chat logs; one missed detail breaks the next run.</text>
+
+      <text x="0" y="142" fill="#fb7185" font-size="16" font-weight="700">✕  Blind execution &amp; workspace collisions</text>
+      <text x="26" y="164" fill="#94a3b8" font-size="13">Tokens burn before you see the plan, and parallel agents overwrite files.</text>
+    </g>
+  </g>
+
+  <!-- Right Panel: AgentGenome -->
+  <g transform="translate(614, 4)">
+    <rect width="582" height="278" rx="16" fill="url(#rightBg)" stroke="#145343" stroke-width="1.4"/>
+    <rect x="26" y="24" width="234" height="26" rx="13" fill="#083329"/>
+    <text x="143" y="41" text-anchor="middle" fill="#6ee7b7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="12" font-weight="700">WITH AGENTGENOME · VERIFIED SOP</text>
+
+    <g transform="translate(28, 74)" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif">
+      <text x="0" y="18" fill="#34d399" font-size="16" font-weight="700">✔  Every step is gated by deterministic checks</text>
+      <text x="26" y="40" fill="#cbd5e1" font-size="13">Read-only reviewers + Python verifiers validate outputs; failures auto-rollback.</text>
+
+      <text x="0" y="80" fill="#34d399" font-size="16" font-weight="700">✔  Package once, reuse across Claude / Codex / Qoder / Pi</text>
+      <text x="26" y="102" fill="#cbd5e1" font-size="13">Turn rules + scripts into portable SOP packages with hard token/time budgets.</text>
+
+      <text x="0" y="142" fill="#34d399" font-size="16" font-weight="700">✔  0-token visual preview &amp; human approval gates</text>
+      <text x="26" y="164" fill="#cbd5e1" font-size="13">Inspect the full workflow graph free in Web UI and pause before risky changes.</text>
+    </g>
+  </g>
+</svg>

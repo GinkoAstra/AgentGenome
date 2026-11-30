@@ -1,0 +1,295 @@
+//! System tools exposed to `Agent` containers: `Memory Index` active Query,
+//! artifact IO, and declarative Pod primitives (`fork`, `diff`, `merge`, `@`, `expand`).
+
+use crate::core::api::CoreApi;
+use crate::core::protocol::entities::{JoinRule, WorkerTemplate};
+use crate::core::protocol::model::{Actor, ArtifactRef, new_id, now_rfc3339};
+use crate::core::protocol::primitives::{
+    DiffView, IntentRecord, MemoryEntry, MemoryQuery, MentionTarget, PrimitiveIntent, SignalImpact,
+};
+use crate::core::protocol::{Error, Result};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "tool", rename_all = "snake_case")]
+pub enum AgentToolCall {
+    QueryMemory {
+        node_id: Option<String>,
+        worker_id: Option<String>,
+        tag: Option<String>,
+        keyword: Option<String>,
+        limit: Option<usize>,
+    },
+    PutMemory {
+        tag: String,
+        summary: String,
+        branch: Option<String>,
+        content_ref: Option<ArtifactRef>,
+    },
+    PutArtifact {
+        media_type: String,
+        content_base64: String,
+    },
+    Fork {
+        branch_name: String,
+        base_rev: Option<String>,
+        bind_to_agent: Option<String>,
+    },
+    Diff {
+        base_ref: String,
+        head_ref: String,
+    },
+    Merge {
+        source_branch: String,
+        target_branch: Option<String>,
+        expected_main_rev: String,
+        summary: String,
+        #[serde(default)]
+        outputs: BTreeMap<String, ArtifactRef>,
+        #[serde(default)]
+        seal_pod: bool,
+    },
+    Mention {
+        target: MentionTarget,
+        summary: String,
+        detail: Option<String>,
+        branch_ref: Option<String>,
+        impact: SignalImpact,
+    },
+    Expand {
+        children: Vec<WorkerTemplate>,
+        join_rule: JoinRule,
+    },
+}
+
+impl AgentToolCall {
+    pub fn tool_name(&self) -> &'static str {
+        match self {
+            Self::QueryMemory { .. } => "query_memory",
+            Self::PutMemory { .. } => "put_memory",
+            Self::PutArtifact { .. } => "put_artifact",
+            Self::Fork { .. } => "fork",
+            Self::Diff { .. } => "diff",
+            Self::Merge { .. } => "merge",
+            Self::Mention { .. } => "mention",
+            Self::Expand { .. } => "expand",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentToolOutput {
+    Memories { items: Vec<MemoryEntry> },
+    MemorySaved { entry: MemoryEntry },
+    ArtifactSaved { artifact: ArtifactRef },
+    Diff { view: DiffView },
+    IntentSubmitted { record: IntentRecord },
+}
+
+pub struct AgentToolGateway {
+    api: Arc<CoreApi>,
+}
+
+impl AgentToolGateway {
+    pub fn new(api: Arc<CoreApi>) -> Self {
+        Self { api }
+    }
+
+    pub fn execute(&self, actor: &Actor, call: AgentToolCall) -> Result<AgentToolOutput> {
+        let run_id = actor
+            .run_id
+            .as_deref()
+            .ok_or_else(|| Error::unauthorized("tool call requires bound run_id"))?;
+        let worker_id = actor
+            .worker_id
+            .as_deref()
+            .ok_or_else(|| Error::unauthorized("tool call requires bound worker_id"))?;
+        let agent_id = actor
+            .agent_id
+            .as_deref()
+            .ok_or_else(|| Error::unauthorized("tool call requires bound agent_id"))?;
+
+        let worker = self.api.get_worker(worker_id)?;
+        let agent = self.api.get_agent(agent_id)?;
+        let name = call.tool_name();
+        let pod_allows = worker.spec.permissions.allowed_tools.contains("*")
+            || worker.spec.permissions.allowed_tools.contains(name);
+        if !pod_allows {
+            return Err(Error::unauthorized(format!(
+                "tool `{name}` disallowed by pod PermissionSet"
+            )));
+        }
+        let agent_allows = agent
+            .spec
+            .granted_tools
+            .iter()
+            .any(|t| t == "*" || t == name);
+        if !agent_allows {
+            return Err(Error::unauthorized(format!(
+                "tool `{name}` not in agent granted_tools"
+            )));
+        }
+
+        match call {
+            AgentToolCall::QueryMemory { .. }
+            | AgentToolCall::PutMemory { .. }
+            | AgentToolCall::PutArtifact { .. } => self.execute_data_tool(
+                actor,
+                run_id,
+                worker_id,
+                agent_id,
+                worker.spec.node_id,
+                agent.spec.mount_branch,
+                call,
+            ),
+            _ => self.execute_pod_primitive(
+                actor,
+                worker_id,
+                agent_id,
+                worker.status.main_head_rev,
+                call,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_data_tool(
+        &self,
+        actor: &Actor,
+        run_id: &str,
+        worker_id: &str,
+        agent_id: &str,
+        node_id: String,
+        mount_branch: String,
+        call: AgentToolCall,
+    ) -> Result<AgentToolOutput> {
+        match call {
+            AgentToolCall::QueryMemory {
+                node_id: q_node,
+                worker_id: q_worker,
+                tag,
+                keyword,
+                limit,
+            } => {
+                let items = self.api.query_memory(&MemoryQuery {
+                    run_id: run_id.to_owned(),
+                    node_id: q_node,
+                    worker_id: q_worker,
+                    tag,
+                    keyword,
+                    limit: limit.unwrap_or(20),
+                })?;
+                Ok(AgentToolOutput::Memories { items })
+            }
+            AgentToolCall::PutMemory {
+                tag,
+                summary,
+                branch,
+                content_ref,
+            } => {
+                let entry = self.api.put_memory(
+                    actor,
+                    MemoryEntry {
+                        memory_id: new_id("mem"),
+                        run_id: run_id.to_owned(),
+                        node_id,
+                        worker_id: Some(worker_id.to_owned()),
+                        agent_id: Some(agent_id.to_owned()),
+                        branch: branch.or(Some(mount_branch)),
+                        tag,
+                        summary,
+                        content_ref,
+                        created_at: now_rfc3339(),
+                    },
+                )?;
+                Ok(AgentToolOutput::MemorySaved { entry })
+            }
+            AgentToolCall::PutArtifact {
+                media_type,
+                content_base64,
+            } => {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(content_base64)
+                    .map_err(|e| Error::invalid(format!("invalid base64: {e}")))?;
+                let artifact = self.api.put_artifact(actor, &bytes, &media_type)?;
+                Ok(AgentToolOutput::ArtifactSaved { artifact })
+            }
+            _ => Err(Error::internal("unreachable data tool dispatch")),
+        }
+    }
+
+    fn execute_pod_primitive(
+        &self,
+        actor: &Actor,
+        worker_id: &str,
+        agent_id: &str,
+        main_head_rev: String,
+        call: AgentToolCall,
+    ) -> Result<AgentToolOutput> {
+        let intent = match call {
+            AgentToolCall::Diff { base_ref, head_ref } => {
+                let view = self.api.diff_branches(worker_id, &base_ref, &head_ref)?;
+                return Ok(AgentToolOutput::Diff { view });
+            }
+            AgentToolCall::Fork {
+                branch_name,
+                base_rev,
+                bind_to_agent,
+            } => PrimitiveIntent::Fork {
+                worker_id: worker_id.to_owned(),
+                from_agent_id: agent_id.to_owned(),
+                branch_name,
+                base_rev: base_rev.unwrap_or(main_head_rev),
+                bind_to_agent,
+            },
+            AgentToolCall::Merge {
+                source_branch,
+                target_branch,
+                expected_main_rev,
+                summary,
+                outputs,
+                seal_pod,
+            } => PrimitiveIntent::Merge {
+                worker_id: worker_id.to_owned(),
+                from_agent_id: agent_id.to_owned(),
+                source_branch,
+                target_branch: target_branch.unwrap_or_else(|| "main".into()),
+                expected_main_rev,
+                summary,
+                outputs,
+                seal_pod,
+            },
+            AgentToolCall::Mention {
+                target,
+                summary,
+                detail,
+                branch_ref,
+                impact,
+            } => PrimitiveIntent::Mention {
+                worker_id: worker_id.to_owned(),
+                from_agent_id: agent_id.to_owned(),
+                target,
+                summary,
+                detail,
+                branch_ref,
+                impact,
+            },
+            AgentToolCall::Expand {
+                children,
+                join_rule,
+            } => PrimitiveIntent::Expand {
+                worker_id: worker_id.to_owned(),
+                from_agent_id: agent_id.to_owned(),
+                children,
+                join_rule,
+            },
+            _ => return Err(Error::internal("unreachable primitive dispatch")),
+        };
+        let record = self.api.submit_intent(actor, intent)?;
+        Ok(AgentToolOutput::IntentSubmitted { record })
+    }
+}

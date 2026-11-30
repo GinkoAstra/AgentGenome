@@ -1,65 +1,34 @@
-# Examples
+# Built-In AgentGenome Package (`examples/`)
 
-These examples use the same Graph `/2` control plane for different purposes. Business rules live in Task definitions and explicitly deployed Checkers; the Scheduler remains business-agnostic.
+This directory ships with **[`create-sop/`](create-sop/genome.yaml)** (`v0.3.0`), the reference [`agentgenome.io/v1`](../docs/package-spec.md) meta-workflow that converts plain-language SOP requirements and existing scripts into verified, ready-to-preview AgentGenome packages.
 
-## Choose an example
+---
 
-| Example | Best for | Workers and reviewers | Input | Expected delivery |
-| --- | --- | --- | --- | --- |
-| [Clean + profile](agent-workflow/graph-clean.yaml) | A first business workflow with deterministic acceptance | Pi Workers; trusted program Checkers | `clean-input.json` | `clean.json` + `profile.json` |
-| [Evidence Goal](agent-workflow/graph-goal.yaml) | Source-grounded work with deterministic rendering | Pi evidence Worker; trusted programs | `research-notes.md` | `quotes.json` + offline `lesson.html` |
-| [Graph Builder](agent-workflow/GRAPH-BUILDER.md) | Exploring conversational Graph creation | Pi Worker and Pi Checker | Confirmed requirements | Candidate YAML; real API validation still required |
-| [Two-stage protocol](agent-workflow/graph-two-stage.yaml) | Control-plane dependency and review wiring | Controlled program fixtures | Protocol fixture | Not a business result |
-| [Human start gate](agent-workflow/graph-human-gate.yaml) | Explicit confirmation before entering a learning practice stage | Pi Workers and reviewer; publisher confirmation | Frozen `topic` material | Accepted notes and practice artifacts |
-| [Host command probe](agent-workflow/graph-command-probe.yaml) | Explicitly authorized host command execution and independent review | Qoder Worker and Qoder Checker | Read-only `ss`/`lsof` probe | Protocol evidence, not a security sandbox |
-| [External programs](programs/) | Deterministic cleaning and evidence Checkers | Independently deployed Python processes | Absolute code path + matching SHA256 | Trusted review or rendering behavior |
+## `create-sop` Overview (`v0.3.0`)
 
-The [detailed example guide](agent-workflow/README.md) provides the exact trusted-program configuration, startup commands, expected outputs, human-confirmation flow, and cleanup steps.
+| Stage (`Node`) | Deliverable Artifact | Built-In Verification Gate |
+| :--- | :--- | :--- |
+| **1. `sop_blueprint`** | `scope_manifest`, `artifact_dag_spec`, `dag_mermaid` | [`spec/verify_blueprint.py`](create-sop/spec/verify_blueprint.py) + [`validate_dag_spec.py`](create-sop/mounts/scripts/validate_dag_spec.py): locks a single deliverable, extracts numbered `hard_rules`, rejects redundant 1-to-1 linear splits, and enforces read-only / `startGate` ancestors ahead of any `external_mutation` stage. |
+| **2. `verified_package`** | `package_archive`, `verify_selftest_report` | [`spec/verify_package_bundle.py`](create-sop/spec/verify_package_bundle.py) + [`run_verifier_selftest.py`](create-sop/mounts/scripts/run_verifier_selftest.py): enforces 100% reusable script mounting/invocation, static rule compliance, and adversarial `pass/` + `fail_<rule_id>/` testing (`mutation_score == 1.0`). |
+| **3. `draft_preview_receipt`** | `draft_preview_receipt` | [`spec/verify_draft_receipt.py`](create-sop/spec/verify_draft_receipt.py): registers the compiled bundle as a `not_applied` draft and verifies the `/trace/live` URL projection. |
 
-## Recommended path
+---
 
-1. Open the [interactive tour](../docs/showcase/) to understand candidate review and revision with scripted local data.
-2. Follow the [Quickstart](../docs/quickstart.md) to build the Rust Core and install a native client entry.
-3. Run the [cleaning example](agent-workflow/README.md) in an isolated data directory.
-4. Inspect real review receipts and export only accepted artifacts.
-5. Verify the exported bytes independently before treating them as a business delivery.
+## Common Commands (`compile` → `draft` → `apply`)
 
-A static tour, a terminal Run state, a Checker receipt, and an independent output check answer different questions. Keep all relevant evidence with your result.
+```bash
+# 1. Zero-token static validation (enforces all 6 compiler admission rules)
+cargo run --manifest-path rust/Cargo.toml -- compile examples/create-sop
 
-## What the examples prove
+# 2. Register as a zero-process `not_applied` draft and inspect `/trace/live`
+cargo run --manifest-path rust/Cargo.toml -- draft examples/create-sop \
+  --endpoint http://127.0.0.1:18791 \
+  --token demo-token
 
-### Clean + profile
-
-The Worker normalizes six rows, drops two invalid rows and one duplicate, and reports audit counters. A trusted program Checker recomputes the expected result from the frozen original input. The profile stage starts only after the clean output is accepted.
-
-This is the smallest complete example of **candidate → independent review → committed accepted output → dependent work**.
-
-### Evidence Goal
-
-The Agent selects verbatim, contiguous excerpts from pinned local notes. Trusted programs check source coverage and correspondence, render a fixed offline page, and byte-compare the result.
-
-This example verifies source correspondence and deterministic rendering—not open-ended research quality, current web facts, or scientific truth. It has no web tool.
-
-### Graph Builder
-
-Graph Builder converts confirmed requirements into candidate Graph YAML. Its output still needs real API validation and deliberate publication. Structural validation does not promise that every generated SOP is useful or that a model will always produce publishable YAML.
-
-### Two-stage protocol
-
-This deterministic fixture exercises Graph dependencies and review wiring. It must not be presented as a successful data-cleaning or business workflow.
-
-### Human start gate
-
-The `practice` Node waits for an explicit publisher confirmation before its first Worker is bound. Trace displays the waiting state but cannot approve it. Starting a Run is not implicit consent to the gate prompt, and the Teacher must not confirm on the user's behalf.
-
-Structural and protocol tests cover the gate; real-model teaching quality is not thereby accepted.
-
-### Host command probe
-
-The Qoder Worker receives an explicit `run_command` grant for a narrow read-only host probe, and an independent Checker reviews its result. Native command execution follows the host CLI's own permissions and is **not sandboxed**. Do not generalize this example into arbitrary command authorization.
-
-## Operational safety
-
-Trusted external programs are registered at service startup through `--program-config`. Their code path, interpreter, capabilities, and SHA256 are validated. Use separate data directories for examples with different trusted deployments, and stop only services you started.
-
-Run-specific artifacts, Teacher workspaces, credentials, and event logs belong in a local work directory, not in the source examples. Python is used by optional example programs only; the native Core does not depend on it.
+# 3. Bind sample inputs from `tests/` and transition to Running
+cargo run --manifest-path rust/Cargo.toml -- apply <RUN_ID> \
+  --endpoint http://127.0.0.1:18791 \
+  --token demo-token \
+  --input raw_requirement=examples/create-sop/tests/sample-requirement/raw_requirement.md \
+  --input existing_materials=examples/create-sop/tests/sample-requirement/existing_materials.json
+```

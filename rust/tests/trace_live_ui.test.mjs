@@ -1,0 +1,261 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { overviewHTML, treeHTML, detailHTML, logsPaneHTML, fmtNum } from "../src/trace/assets/live.mjs";
+
+const sampleMetrics = {
+  seq: 18,
+  follow_target: "run-1:prep:cut_veg",
+  run: {
+    run_id: "run-1",
+    title: "breakfast-sop",
+    status: "running",
+    node_settled: 0,
+    node_total: 2,
+    elapsed_s: 42.3,
+    max_parallel_pods: 4,
+    description: "并行烧水备菜并出锅早餐",
+    run_inputs: ["tea", "greens"],
+    run_outputs: ["prep_snapshot", "meal"],
+    output_edges: [
+      { out_name: "prep_snapshot", from_phase_id: "run-1:prep", from_label: "prep", key: "prep_bundle" },
+      { out_name: "meal", from_phase_id: "run-1:cook", from_label: "cook", key: "meal" },
+    ],
+  },
+  phases: [
+    {
+      phase_id: "run-1:prep",
+      title: "prep",
+      status: "running",
+      is_active: true,
+      worker_settled: 1,
+      worker_total: 3,
+      dependencies: [],
+      upstream_failed: false,
+      gate_waiting: false,
+      join_rule: "all",
+      required_outputs: ["prep_bundle"],
+      contract_desc: "食材清洗切配与烧水就绪包",
+      out_degree: 1,
+      is_bottleneck: true,
+      on_tracer_path: true,
+      topo_layer: 0,
+      input_bindings: [{ slot: "tea", source_kind: "run_input", from_label: "tea", from_phase_id: null, key: "tea" }],
+    },
+    {
+      phase_id: "run-1:cook",
+      title: "cook",
+      status: "pending",
+      is_active: false,
+      worker_settled: 0,
+      worker_total: 1,
+      dependencies: ["prep"],
+      upstream_failed: false,
+      gate_waiting: true,
+      gate_prompt: "确认备菜完成后点火烹饪",
+      join_rule: "all",
+      required_outputs: ["meal"],
+      contract_desc: "出锅早餐成品",
+      out_degree: 0,
+      is_bottleneck: false,
+      on_tracer_path: true,
+      topo_layer: 1,
+      input_bindings: [{ slot: "prep_bundle", source_kind: "node_output", from_label: "prep", from_phase_id: "run-1:prep", key: "prep_bundle" }],
+    },
+  ],
+  workers: [
+    {
+      worker_id: "run-1:prep:boil_water",
+      phase_id: "run-1:prep",
+      parent_worker_id: null,
+      parent_title: null,
+      title: "boil_water",
+      goal: "boil kettle",
+      status: "running",
+      duration_s: 15,
+      depends_on: [],
+      child_join: "all",
+      quota: { max_provider_calls: 20, max_tool_calls: 40, max_tokens: 50000, max_depth: 3, rem_provider_calls: 20, rem_depth: 3 },
+      usage: { provider_calls: null, tool_calls: 2, tokens: null },
+      budget_exceeded: false,
+      branches: ["main"],
+      conflicts: [],
+      inputs: ["tea"],
+      outputs: [],
+      failure_reason: null,
+      memories: [],
+      agents: [
+        { agent_id: "a1", name: "kettle", role: "worker", backend: "codex", mount_branch: "main", phase: "active", inbox_pending: 0, delivered_seq: 1, usage: {}, last_summary: "heating", last_error: null },
+      ],
+    },
+    {
+      worker_id: "run-1:prep:wash_veg",
+      phase_id: "run-1:prep",
+      parent_worker_id: null,
+      parent_title: null,
+      title: "wash_veg",
+      goal: "wash greens",
+      status: "done",
+      duration_s: 8,
+      depends_on: [],
+      child_join: "all",
+      quota: { max_provider_calls: 20, max_tool_calls: 40, max_tokens: 50000, max_depth: 3, rem_provider_calls: 20, rem_depth: 3 },
+      usage: { provider_calls: 1, tool_calls: 1, tokens: 320 },
+      budget_exceeded: false,
+      branches: ["main"],
+      conflicts: [],
+      inputs: [],
+      outputs: ["washed"],
+      failure_reason: null,
+      memories: [],
+      agents: [],
+    },
+    {
+      worker_id: "run-1:prep:cut_veg",
+      phase_id: "run-1:prep",
+      parent_worker_id: null,
+      parent_title: null,
+      title: "cut_veg",
+      goal: "slice greens with peer review",
+      status: "running",
+      duration_s: 6,
+      depends_on: ["wash_veg"],
+      child_join: "all",
+      quota: { max_provider_calls: 20, max_tool_calls: 40, max_tokens: 50000, max_depth: 3, rem_provider_calls: 15, rem_depth: 3 },
+      usage: { provider_calls: 2, tool_calls: 4, tokens: 900 },
+      budget_exceeded: false,
+      branches: ["main", "feat-coder"],
+      entry_agents: ["coder"],
+      mergers: ["checker"],
+      allowed_mentions: { coder: ["checker"] },
+      conflicts: ["feat-coder->main: knife.rs"],
+      inputs: ["washed"],
+      outputs: [],
+      failure_reason: null,
+      memories: [{ tag: "mention", summary: "ready for review on feat-coder", branch: "feat-coder" }],
+      agents: [
+        { agent_id: "a2", name: "coder", role: "author", backend: "pi", mount_branch: "feat-coder", phase: "idle", instructions: "Slice vegetables cleanly on feat-coder", inbox_pending: 0, delivered_seq: 1, usage: {}, last_summary: "sliced", last_error: null },
+        { agent_id: "a3", name: "checker", role: "reviewer", backend: "qoder", mount_branch: "main", phase: "active", instructions: "Audit diff and merge into main", inbox_pending: 1, delivered_seq: 1, usage: {}, last_summary: null, last_error: null },
+      ],
+    },
+    {
+      worker_id: "run-1:prep:cut_veg:sub:fine_julienne",
+      phase_id: "run-1:prep",
+      parent_worker_id: "run-1:prep:cut_veg",
+      parent_title: "cut_veg",
+      title: "cut_veg:sub:fine_julienne",
+      goal: "recursive sub-worker",
+      status: "running",
+      duration_s: 2,
+      depends_on: [],
+      child_join: "all",
+      quota: { max_provider_calls: 5, max_tool_calls: 10, max_tokens: 10000, max_depth: 2, rem_provider_calls: 5, rem_depth: 2 },
+      usage: { provider_calls: 1, tool_calls: 1, tokens: 120 },
+      budget_exceeded: false,
+      branches: ["main"],
+      conflicts: [],
+      inputs: [],
+      outputs: [],
+      failure_reason: null,
+      memories: [],
+      agents: [],
+    },
+  ],
+  logs: {
+    "run-1:prep:cut_veg": [
+      { seq: 12, level: "info", text: "worker_allocated: cut_veg" },
+      { seq: 18, level: "ok", text: "pod_merged: sliced" },
+    ],
+  },
+};
+
+test("R1 null != 0 renders placeholder dash instead of 0", () => {
+  assert.match(fmtNum(null), /—/);
+  assert.equal(fmtNum(0), "0");
+});
+
+test("3-layer SVG Artifact DAG -> Worker Tree/DAG -> Multi-Agent Containers renders CSP-clean HTML", () => {
+  const ovLR = overviewHTML(sampleMetrics, "run-1:prep:cut_veg", "LR");
+  const ovBT = overviewHTML(sampleMetrics, "phase:run-1:cook", "BT");
+  const tree = treeHTML(sampleMetrics, "run-1:prep:cut_veg", 0);
+  const detailWorker = detailHTML(sampleMetrics, "run-1:prep:cut_veg", 0);
+  const detailPhase = detailHTML(sampleMetrics, "phase:run-1:cook", 0);
+  const logs = logsPaneHTML(sampleMetrics, "run-1:prep:cut_veg");
+
+  for (const fragment of [ovLR, ovBT, tree, detailWorker, detailPhase, logs]) {
+    assert.ok(!fragment.includes("style="), "must obey strict CSP style-src 'self' (no inline style=)");
+  }
+
+  // SVG Artifact DAG renders Starting Materials, Node cards, directed Bezier paths, bottleneck ★, tracer ⚡, and gate ⏸
+  assert.match(ovLR, /<svg viewBox=/);
+  assert.match(ovLR, /<path d="M /);
+  assert.match(ovLR, /原料 · tea/);
+  assert.match(ovLR, /终局 · prep_snapshot/);
+  assert.match(ovLR, /终局 · meal/);
+  assert.match(ovLR, /★瓶颈/);
+  assert.match(ovLR, /⇄/);
+  assert.match(ovLR, /⏸/);
+  assert.match(ovBT, /data-dag-dir="BT"/);
+
+  // Tree shows Node -> Worker + sibling depends_on (`⇦ wash_veg`) + recursive child Worker + Pod Agent containers
+  assert.match(tree, /⇦ wash_veg/);
+  assert.match(tree, /coder/);
+  assert.match(tree, /@feat-coder/);
+  assert.match(tree, /cut_veg:sub:fine_julienne/);
+
+  // Worker inspector shows Pod collaboration SVG (with honest active=run & idle=done card classes), inline Agent prompt fold, conflicts, and Memory Index
+  assert.match(detailWorker, /POD COLLABORATION GRAPH/);
+  assert.match(detailWorker, /class="dag-card run"/);
+  assert.match(detailWorker, /class="dag-card done"/);
+  assert.match(detailWorker, /Slice vegetables cleanly on feat-coder/);
+  assert.match(detailWorker, /feat-coder/);
+  assert.match(detailWorker, /Git 冲突/);
+  assert.match(detailWorker, /ready for review on feat-coder/);
+  assert.match(logs, /#18/);
+
+  // Node (`phase:...`) inspector shows contract_desc, startGate prompt, input wiring, and intra-node Worker DAG SVG!
+  assert.match(detailPhase, /确认备菜完成后点火烹饪/);
+  assert.match(detailPhase, /出锅早餐成品/);
+  assert.match(detailPhase, /prep\.prep_bundle/);
+  assert.match(detailPhase, /INTRA-NODE HTN WORKER DAG/);
+});
+
+test("not_applied Draft Run renders dashed draft SVG cards, verifier source fold, and dfmodel container specs", () => {
+  const draft = {
+    seq: 1,
+    follow_target: "r:n1:pod",
+    run: { run_id: "r", title: "review-gate", status: "not_applied", node_settled: 0, node_total: 1, elapsed_s: null, max_parallel_pods: 2, run_inputs: ["task_spec"], run_outputs: ["verified_result"] },
+    phases: [{
+      phase_id: "r:n1", title: "implement_and_review", alias: "经过只读审查的变更补丁", status: "not_applied", is_active: false, worker_settled: 0, worker_total: 1,
+      dependencies: [], upstream_failed: false, gate_waiting: false, join_rule: "all",
+      required_outputs: ["verified_result"], verifier: "spec/verify_review.py", contract_desc: "经独立只读审查的变更补丁",
+    }],
+    workers: [{
+      worker_id: "r:n1:pod", phase_id: "r:n1", parent_worker_id: null, parent_title: null, title: "review_pod", alias: "分支修改与审查合并", goal: "implement and review", status: "not_applied", duration_s: null, depends_on: [], child_join: "all",
+      quota: { max_provider_calls: 20, max_tool_calls: 50, max_tokens: 160000, max_depth: 2, rem_provider_calls: 20, rem_depth: 2 },
+      usage: { provider_calls: null, tool_calls: null, tokens: null }, budget_exceeded: false, branches: ["main", "feat-work"],
+      mounts: [".genome/spec/verify_review.py"],
+      mount_files: [{ path: ".genome/spec/verify_review.py", size: 128, preview: "def main():\n    return 0\n" }],
+      conflicts: [], inputs: ["task_spec"], outputs: [], failure_reason: null, memories: [],
+      agents: [
+        { agent_id: "a1", name: "coder", alias: "代码实现器", role: "author", backend: "qoder", model: "dfmodel", mount_branch: "feat-work", phase: "not_applied", host_tools: ["Read", "Write"], primitives: ["diff", "mention"], write_paths: ["src/**"], io_inputs: ["inputs/task_spec"], io_outputs: ["out/change_summary.json"], instructions: "Write code cleanly", inbox_pending: 0, delivered_seq: 0, usage: {}, last_summary: null, last_error: null },
+        { agent_id: "a2", name: "reviewer", alias: "只读审查员", role: "checker", backend: "qoder", model: "dfmodel", mount_branch: "main", phase: "not_applied", host_tools: ["Read"], primitives: ["diff", "merge"], write_paths: [], io_inputs: [], io_outputs: [], instructions: "Read-only review", inbox_pending: 0, delivered_seq: 0, usage: {}, last_summary: null, last_error: null },
+      ],
+    }],
+    logs: {},
+  };
+  const ov = overviewHTML(draft);
+  const tr = treeHTML(draft, "r:n1:pod", 0);
+  const dtWorker = detailHTML(draft, "r:n1:pod", 0);
+  const dtPhase = detailHTML(draft, "phase:r:n1", 0);
+  assert.match(ov, /hs-cell draft/);
+  assert.match(ov, /dag-card draft/);
+  assert.match(ov, /经过只读审查的变更补丁/);
+  assert.match(ov, /分支修改与审查合并/);
+  assert.match(tr, /代码实现器/);
+  assert.match(tr, /qoder:dfmodel/);
+  assert.match(dtWorker, /not_applied · 草案未执行/);
+  assert.match(dtWorker, /只读审查员/);
+  assert.match(dtWorker, /write=\[\]只读/);
+  assert.match(dtWorker, /spec\/verify_review\.py/);
+  assert.match(dtPhase, /def main\(\):/);
+});
