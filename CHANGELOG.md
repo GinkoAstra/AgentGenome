@@ -6,6 +6,7 @@ Notable changes to AgentGenome are documented in this file.
 
 ### Added
 
+- **Zero-setup `/agentgenome` CLI entry & multi-platform installer:** Added `agentgenome install`, `agentgenome up/stop`, and built-in MCP `stdio` bridge (`agentgenome mcp`) that connects to or auto-starts `~/.agentgenome` across Claude Code, Qoder, Codex, and Pi, paired with root `install.sh` and GitHub Actions Releases (`linux-x86_64`, `macos-arm64`, `macos-x86_64`).
 - **Clean-slate 6-module hexagonal runtime (`rust/src/`):** Rebuilt around zero-out-degree `core/` (`protocol`, `api`, `tools`, `scheduler`, `controller`, `server`, `client`) with isolated L1 satellites (`database`, `adapter`, `trace`, `teacher`) and `cli::bootstrap` dependency injection, verified by the 12-rule `tools/rust-diag-tool` static analyzer.
 - **Kubernetes-aligned 3-layer data plane (`Node -> Worker Pod -> Agent Container`):** Single-column SQLite `Spec`/`Status` CAS isolation, Pod Namespace dual-layer Git worktrees (`main` + `@feat-*`), conserved 5-dimensional `Quota` budgets, post-turn `write_paths` sandbox rollback, and pre-seal `spec/verify_*.py` contract gates.
 - **Six declarative collaboration & recursion primitives:** `fork`, `diff`, `merge`, `mention` (`@`), `expand`, and `join`, paired with `Memory Index` (`query_memory` / `put_memory`) and 3-tier `Mail` signal filtering.

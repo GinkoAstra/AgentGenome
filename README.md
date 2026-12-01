@@ -58,24 +58,33 @@ Explore the package in **[`examples/README.md`](examples/README.md)**.
 
 ## Quickstart
 
-Previewing workflows in the browser requires **zero API keys and zero token spend**.
+### 1. Install on macOS or Linux
 
 ```bash
-# 1. Build the binary & statically validate the built-in create-sop package (0 tokens)
-cargo build --release --locked --manifest-path rust/Cargo.toml
-export AG="$PWD/rust/target/release/agentgenome"
-"$AG" compile examples/create-sop
-
-# 2. Start the local service & open a 0-token visual draft preview
-"$AG" serve --data-dir /tmp/ag-demo --bind 127.0.0.1:18791 --token demo-token &
-"$AG" draft examples/create-sop --endpoint http://127.0.0.1:18791 --token demo-token
-# -> Open the printed http://127.0.0.1:18791/trace/live?run=... URL in your browser
-
-# 3. Run create-sop on a real requirement once your AI CLI is configured
-"$AG" apply <RUN_ID> --endpoint http://127.0.0.1:18791 --token demo-token \
-  --input raw_requirement=examples/create-sop/tests/sample-requirement/raw_requirement.md \
-  --input existing_materials=examples/create-sop/tests/sample-requirement/existing_materials.json
+curl -fsSL https://raw.githubusercontent.com/GinkoAstra/AgentGenome/main/install.sh | sh
 ```
+
+This downloads the prebuilt release binary (**macOS Apple Silicon**, **macOS Intel**, or **Linux x86_64**), verifies its SHA256 checksum, and registers `/agentgenome` into your installed AI CLIs (**Claude Code**, **Qoder**, **Codex**, **Pi**).
+
+### 2. Open Your AI CLI and Run `/agentgenome`
+
+```text
+/agentgenome
+```
+
+`/agentgenome` connects to your local AgentGenome server (or **starts it automatically in the background** if it isn't running yet). From right inside your chat session, ask it to:
+- **Preview a workflow free (`0` tokens)** and open the live `/trace/live` graph in your browser.
+- **Turn a plain requirement + existing scripts into a reusable SOP** via `create-sop`.
+- **Run a workflow** and pause at `⏸ Human Gates` for your approval before risky changes.
+
+<details>
+<summary><b>Build from source (Rust)</b></summary>
+
+```bash
+cargo build --release --locked --manifest-path rust/Cargo.toml
+./rust/target/release/agentgenome install
+```
+</details>
 
 Want a zero-install click-through first? Open the **[Interactive Browser Tour](https://ginkoastra.github.io/AgentGenome/)**.
 

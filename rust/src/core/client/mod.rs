@@ -1,11 +1,13 @@
 //! Official Core remote HTTP SDK (`CoreClient`) used by `teacher/` and `cli/`.
 
-use crate::core::protocol::entities::{DesiredRunState, Run};
+use crate::core::protocol::entities::{DesiredRunState, Node, Run};
 use crate::core::protocol::graph::GraphDefinition;
 use crate::core::protocol::model::ArtifactRef;
 use crate::core::protocol::primitives::DomainEvent;
 use crate::core::protocol::{Error, ErrorCode, Result};
-use crate::core::server::{CreateRunRequest, RunDesiredRequest, UploadArtifactRequest};
+use crate::core::server::{
+    ApproveGateRequest, CreateRunRequest, RunDesiredRequest, UploadArtifactRequest,
+};
 use crate::core::tools::{AgentToolCall, AgentToolOutput};
 use base64::Engine as _;
 use reqwest::header::AUTHORIZATION;
@@ -162,6 +164,30 @@ impl CoreClient {
             .http
             .get(format!("{}/v1/runs", self.endpoint))
             .header(AUTHORIZATION, self.bearer())
+            .send()
+            .await
+            .map_err(|e| Error::new(ErrorCode::Io, e.to_string()))?;
+        decode_response(resp).await
+    }
+
+    pub async fn get_run_trace(&self, run_id: &str) -> Result<serde_json::Value> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/runs/{run_id}/trace", self.endpoint))
+            .header(AUTHORIZATION, self.bearer())
+            .send()
+            .await
+            .map_err(|e| Error::new(ErrorCode::Io, e.to_string()))?;
+        decode_response(resp).await
+    }
+
+    pub async fn approve_gate(&self, node_id: &str, expected_revision: u64) -> Result<Node> {
+        let req = ApproveGateRequest { expected_revision };
+        let resp = self
+            .http
+            .post(format!("{}/v1/nodes/{node_id}/approve", self.endpoint))
+            .header(AUTHORIZATION, self.bearer())
+            .json(&req)
             .send()
             .await
             .map_err(|e| Error::new(ErrorCode::Io, e.to_string()))?;

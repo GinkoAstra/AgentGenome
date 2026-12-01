@@ -1,0 +1,364 @@
+//! Standard JSON-RPC 2.0 MCP `stdio` server (`agentgenome mcp`):
+//! Activated by `/agentgenome` inside Qoder, Claude Code, Codex, or Pi.
+//! Connects to the running local service first, or automatically starts `~/.agentgenome` in the background.
+
+use super::daemon::{ensure_daemon, resolve_home};
+use super::install::materialize_builtin_packages;
+use crate::core::protocol::compiler::compile_package;
+use crate::core::protocol::entities::DesiredRunState;
+use crate::core::protocol::{Error, Result};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+const SERVER_NAME: &str = "agentgenome";
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub async fn run_mcp_stdio(explicit_data_dir: Option<&Path>) -> Result<()> {
+    let stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    let mut lines = BufReader::new(stdin).lines();
+
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(resp) = handle_rpc_message(&msg, explicit_data_dir).await {
+            let mut encoded = serde_json::to_string(&resp)
+                .map_err(|e| Error::internal(format!("encode mcp response: {e}")))?;
+            encoded.push('\n');
+            stdout.write_all(encoded.as_bytes()).await?;
+            stdout.flush().await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn handle_rpc_message(msg: &Value, explicit_data_dir: Option<&Path>) -> Option<Value> {
+    let method = msg.get("method").and_then(Value::as_str)?;
+    // Notifications carry no `id` and expect no response.
+    let id = msg.get("id")?.clone();
+    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let result = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": { "tools": {} },
+            "serverInfo": {
+                "name": SERVER_NAME,
+                "version": SERVER_VERSION
+            },
+            "instructions": "AgentGenome MCP server. Call `ag_connect` first when `/agentgenome` is invoked: it connects to the local server (or starts it automatically) and returns the Live Web Trace URL and built-in `create-sop` package path."
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match dispatch_tool(name, &args, explicit_data_dir).await {
+                Ok(payload) => Ok(json!({
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                    }],
+                    "structuredContent": payload,
+                    "isError": false
+                })),
+                Err(err) => Ok(json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("error ({:?}): {}", err.code, err.message)
+                    }],
+                    "isError": true
+                })),
+            }
+        }
+        other => Err((-32601, format!("method not found: `{other}`"))),
+    };
+
+    match result {
+        Ok(res) => Some(json!({ "jsonrpc": "2.0", "id": id, "result": res })),
+        Err((code, message)) => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message }
+        })),
+    }
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "ag_connect",
+            "description": "Connect to the local AgentGenome server (automatically starting the background daemon in ~/.agentgenome if not running). Returns endpoint, /trace/live URL, built-in create-sop path, and recent Runs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ag_compile_package",
+            "description": "Statically validate an agentgenome.io/v1 SOP package directory across all 6 zero-token compiler gates.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pkg_dir": { "type": "string", "description": "Path to the SOP package directory containing genome.yaml" },
+                    "backend": { "type": "string", "description": "Optional backend override (qoder, claude, codex, pi)" },
+                    "model": { "type": "string", "description": "Optional model override" }
+                },
+                "required": ["pkg_dir"]
+            }
+        },
+        {
+            "name": "ag_draft_package",
+            "description": "Compile a package directory and register it as a zero-token `not_applied` Draft Run so the user can preview the full SVG workflow graph in /trace/live before execution.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pkg_dir": { "type": "string", "description": "Path to the SOP package directory (or omit to draft built-in create-sop)" },
+                    "backend": { "type": "string" },
+                    "model": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "ag_apply_run",
+            "description": "Upload concrete input files and transition a Draft Run to `running` via optimistic CAS.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "inputs": {
+                        "type": "object",
+                        "description": "Map of declared input key -> local file path to freeze as SHA256 artifact",
+                        "additionalProperties": { "type": "string" }
+                    }
+                },
+                "required": ["run_id"]
+            }
+        },
+        {
+            "name": "ag_get_run_trace",
+            "description": "Read live progress, stage status, paused human startGate prompts, and verified outputs for a Run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" }
+                },
+                "required": ["run_id"]
+            }
+        },
+        {
+            "name": "ag_approve_gate",
+            "description": "Approve a paused human `startGate` on a stage Node ONLY after the user explicitly confirms in chat.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "node_id": { "type": "string" }
+                },
+                "required": ["run_id", "node_id"]
+            }
+        }
+    ])
+}
+
+async fn dispatch_tool(
+    name: &str,
+    args: &Value,
+    explicit_data_dir: Option<&Path>,
+) -> Result<Value> {
+    let home = resolve_home(explicit_data_dir)?;
+    let create_sop_dir = materialize_builtin_packages(&home)?;
+
+    if name == "ag_compile_package" {
+        let dir = args
+            .get("pkg_dir")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::invalid("missing `pkg_dir`"))?;
+        let backend = args.get("backend").and_then(Value::as_str);
+        let model = args.get("model").and_then(Value::as_str);
+        let pkg = compile_package(Path::new(dir), backend, model)?;
+        return Ok(json!({
+            "ok": true,
+            "name": pkg.name,
+            "version": pkg.version,
+            "backend": pkg.backend,
+            "model": pkg.model,
+            "declared_inputs": pkg.declared_inputs,
+            "nodes": pkg.graph.nodes.len(),
+            "mounts": pkg.blobs.len()
+        }));
+    }
+
+    let daemon = ensure_daemon(explicit_data_dir).await?;
+    let ep = daemon.record.endpoint.as_str();
+
+    match name {
+        "ag_connect" => {
+            let runs = daemon.client.list_runs().await.unwrap_or_default();
+            let recent: Vec<Value> = runs
+                .iter()
+                .take(10)
+                .map(|r| {
+                    json!({
+                        "run_id": r.meta.id,
+                        "name": r.spec.graph_name,
+                        "alias": r.spec.graph_alias,
+                        "phase": r.status.phase,
+                        "desired": r.spec.desired,
+                        "view_url": format!("{ep}/trace/live?run={}", r.meta.id)
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "endpoint": ep,
+                "trace_live_url": format!("{ep}/trace/live"),
+                "auto_started": daemon.auto_started,
+                "daemon_pid": daemon.record.pid,
+                "builtin_create_sop_dir": create_sop_dir.display().to_string(),
+                "recent_runs": recent
+            }))
+        }
+        "ag_draft_package" => {
+            let pkg_path = args
+                .get("pkg_dir")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or(create_sop_dir);
+            let backend = args.get("backend").and_then(Value::as_str);
+            let model = args.get("model").and_then(Value::as_str);
+            let pkg = compile_package(&pkg_path, backend, model)?;
+            for (_, bytes) in &pkg.blobs {
+                daemon
+                    .client
+                    .put_artifact(bytes, "application/octet-stream")
+                    .await?;
+            }
+            let mut seed_inputs = BTreeMap::new();
+            for inp_key in &pkg.declared_inputs {
+                let placeholder = format!("draft_placeholder:{inp_key}");
+                let art = daemon
+                    .client
+                    .put_artifact(placeholder.as_bytes(), "text/plain")
+                    .await?;
+                seed_inputs.insert(inp_key.clone(), art);
+            }
+            let req_id = format!("mcp-draft-{}-{}", pkg.name, uuid::Uuid::new_v4().simple());
+            let run = daemon
+                .client
+                .create_draft_run(pkg.graph, seed_inputs, &req_id)
+                .await?;
+            Ok(json!({
+                "ok": true,
+                "run_id": run.meta.id,
+                "status": "not_applied",
+                "declared_inputs": pkg.declared_inputs,
+                "view_url": format!("{ep}/trace/live?run={}", run.meta.id)
+            }))
+        }
+        "ag_apply_run" => {
+            let run_id = args
+                .get("run_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::invalid("missing `run_id`"))?;
+            let mut uploaded = BTreeMap::new();
+            if let Some(inp_obj) = args.get("inputs").and_then(Value::as_object) {
+                for (k, v) in inp_obj {
+                    let file_path = v.as_str().ok_or_else(|| {
+                        Error::invalid(format!("input `{k}` must be a file path"))
+                    })?;
+                    let bytes = std::fs::read(file_path)?;
+                    let art = daemon
+                        .client
+                        .put_artifact(&bytes, "application/octet-stream")
+                        .await?;
+                    uploaded.insert(k.clone(), art);
+                }
+            }
+            let cur = daemon.client.get_run(run_id).await?;
+            let opt_inputs = if uploaded.is_empty() {
+                None
+            } else {
+                Some(uploaded)
+            };
+            let updated = daemon
+                .client
+                .set_run_desired_with_inputs(
+                    run_id,
+                    DesiredRunState::Running,
+                    opt_inputs,
+                    cur.meta.revision,
+                )
+                .await?;
+            Ok(json!({
+                "ok": true,
+                "run_id": updated.meta.id,
+                "revision": updated.meta.revision,
+                "desired": "running",
+                "view_url": format!("{ep}/trace/live?run={}", updated.meta.id)
+            }))
+        }
+        "ag_get_run_trace" => {
+            let run_id = args
+                .get("run_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::invalid("missing `run_id`"))?;
+            let trace_json = daemon.client.get_run_trace(run_id).await?;
+            Ok(json!({
+                "ok": true,
+                "run_id": run_id,
+                "view_url": format!("{ep}/trace/live?run={run_id}"),
+                "trace": trace_json
+            }))
+        }
+        "ag_approve_gate" => {
+            let run_id = args
+                .get("run_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::invalid("missing `run_id`"))?;
+            let node_id = args
+                .get("node_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::invalid("missing `node_id`"))?;
+            let trace_val = daemon.client.get_run_trace(run_id).await?;
+            let expected_rev = trace_val
+                .get("nodes")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter().find_map(|nv| {
+                        let nid = nv.pointer("/node/meta/id").and_then(Value::as_str)?;
+                        if nid == node_id {
+                            nv.pointer("/node/meta/revision").and_then(Value::as_u64)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .ok_or_else(|| {
+                    Error::not_found(format!("node `{node_id}` not found in run `{run_id}`"))
+                })?;
+            let node = daemon.client.approve_gate(node_id, expected_rev).await?;
+            Ok(json!({
+                "ok": true,
+                "node_id": node.meta.id,
+                "revision": node.meta.revision,
+                "gate_approved": node.status.gate_approved,
+                "view_url": format!("{ep}/trace/live?run={run_id}")
+            }))
+        }
+        other => Err(Error::invalid(format!("unknown tool `{other}`"))),
+    }
+}

@@ -1,164 +1,85 @@
 # Quickstart
 
-AgentGenome separates **static package compilation**, **zero-side-effect draft preview**, and **live execution** into explicit steps. Nothing executes model calls or mutates external targets until you explicitly apply a Run.
-
-## Prerequisites
-
-- **OS:** Linux x86_64 (`glibc` is the primary validated target) with `git` installed (used by `PodController` to provision isolated Pod worktrees).
-- **Build toolchain:** Stable Rust toolchain (`edition = "2024"`).
-- **Optional execution CLIs:** One or more supported Agent CLIs configured on `PATH` when executing live Agent containers (`qodercli`, `codex`, `claude`, or `pi`), plus `python3` when running package `spec/verify_*.py` verifiers and mounted helper scripts.
-- **Optional UI/installer tests:** Node.js 20+.
-
-> [!TIP]
-> Steps 1 through 4 below (`build`, `compile`, `serve`, and `draft` preview in `/trace/live`) require **zero LLM API keys and zero token spend**. You only need a configured Agent CLI when running `agentgenome apply` in Step 5.
+AgentGenome is designed to run directly from inside your existing AI CLI (**Claude Code**, **Qoder**, **Codex**, or **Pi**) with **zero manual server setup**.
 
 ---
 
-## 1. Build the Native Binary
-
-From the repository root:
+## 1. One-Line Install (macOS & Linux)
 
 ```bash
-cargo build --release --locked --manifest-path rust/Cargo.toml
-export AG="$PWD/rust/target/release/agentgenome"
-"$AG" --version
+curl -fsSL https://raw.githubusercontent.com/GinkoAstra/AgentGenome/main/install.sh | sh
 ```
 
-Inspect available commands at any time with `"$AG" --help`:
+Supported prebuilt platforms:
+- **macOS (Apple Silicon `arm64`)**
+- **macOS (Intel `x86_64`)**
+- **Linux (`x86_64`)**
+
+What the installer does:
+1. Downloads the prebuilt `agentgenome` binary from [GitHub Releases](https://github.com/GinkoAstra/AgentGenome/releases) and verifies its `SHA256SUMS` digest.
+2. Installs `agentgenome` to `~/.local/bin/agentgenome` and unpacks the built-in [`create-sop`](../examples/create-sop/genome.yaml) meta-workflow into `~/.agentgenome/packages/create-sop`.
+3. Non-destructively registers the `/agentgenome` entry and MCP bridge into your detected AI CLIs (`~/.claude`, `~/.qoder`, `~/.codex`, `~/.pi/agent`).
+
+*(To target a single CLI explicitly, pass `-- --client qoder`, `claude`, `codex`, or `pi`.)*
+
+---
+
+## 2. Activate `/agentgenome` Inside Your AI CLI
+
+Open a new session in **Claude Code**, **Qoder (`qodercli`)**, **Codex**, or **Pi**, and enter:
 
 ```text
-usage:
-  agentgenome serve [--data-dir DIR] [--bind ADDR] [--token TOKEN]
-  agentgenome health [--endpoint URL]
-  agentgenome compile <PKG_DIR> [--backend B] [--model M]
-  agentgenome draft <PKG_DIR> [--endpoint URL] [--token TOKEN] [--backend B] [--model M]
-  agentgenome apply <RUN_ID> [--endpoint URL] [--token TOKEN] [--input KEY=FILE ...]
-  agentgenome teacher-prepare --endpoint URL --token TOKEN [--workspace DIR]
+/agentgenome
 ```
+
+### What happens automatically:
+1. **Connect or Auto-Start:** `/agentgenome` checks your local AgentGenome daemon (`~/.agentgenome`). If it is already running, it connects immediately; if not, it **automatically starts the persistent background daemon** and returns your clickable **Live Web Trace** URL (`http://127.0.0.1:18731/trace/live`).
+2. **Preview at 0 Token Cost (`Draft`):** Ask `/agentgenome` to preview `create-sop` or any SOP directory. It registers a `not_applied` draft and gives you a direct `/trace/live?run=<RUN_ID>` link to inspect the 5-column SVG dependency graph, bottlenecks (`★`), human gates (`⏸`), prompts, and check scripts before spending a single token.
+3. **Create & Run Verified SOPs:** Describe a repeatable workflow in plain language (pointing to any existing scripts you want reused). `/agentgenome` compiles, previews, runs isolated branch pods, pauses at `⏸ startGate` checkpoints for your confirmation, and verifies outputs automatically.
+
+Closing your CLI session **never terminates** active Runs—reconnect anytime with `/agentgenome` or inspect `/trace/live` in your browser.
 
 ---
 
-## 2. Statically Compile a Standard Package (0 Tokens)
+## 3. Direct CLI Commands (Optional)
 
-Every package under [`examples/`](../examples/README.md) follows the [`agentgenome.io/v1`](package-spec.md) layout (`genome.yaml` + `agents/*.md` + `spec/verify_*.py` + `mounts/` + `tests/`).
-
-Run the built-in static compiler to verify all 6 admission gates (path confinement, no host path leaks, read-only tool consistency, primitive/merger authorization, acyclic DAG + quota conservation, and end-to-end IO wiring):
+Every action performed by `/agentgenome` is also available directly on the command line (automatically connecting to or starting `~/.agentgenome` when `--endpoint` is omitted):
 
 ```bash
-"$AG" compile examples/create-sop
-```
+# Check or start the background daemon (~/.agentgenome)
+agentgenome up
 
-Expected output:
+# Preview the built-in create-sop workflow at 0 tokens & print /trace/live URL
+agentgenome draft
 
-```text
-compiled `create-sop` v0.3.0 (backend=qoder, model=dfmodel, nodes=3, mounts=7)
-```
+# Preview or statically validate a custom SOP directory (0 tokens, 6 gates)
+agentgenome compile ./my-sop
+agentgenome draft ./my-sop
 
-You can override the target backend or model during compilation or draft registration with `--backend <pi|codex|qoder|claude|program>` and `--model <MODEL_ID>`.
-
----
-
-## 3. Start an Isolated Control Plane Service
-
-Start `agentgenome serve` in a dedicated terminal with an isolated `--data-dir` and explicit publisher `--token`:
-
-```bash
-"$AG" serve \
-  --data-dir /tmp/ag-quickstart \
-  --bind 127.0.0.1:18791 \
-  --token demo-token
-```
-
-In a second terminal, verify service health:
-
-```bash
-export AG="$PWD/rust/target/release/agentgenome"
-"$AG" health --endpoint http://127.0.0.1:18791
-# -> ok
-```
-
----
-
-## 4. Register a `not_applied` Draft and Inspect `/trace/live`
-
-Register a compiled package as a `DesiredRunState::Draft` (`not_applied`) Run. This uploads content-addressed mounts (`mounts/` and `spec/verify_*.py`) and persists the frozen `Run -> Node -> Worker -> Agent` topology **without spawning any Pod worktrees or Agent processes**:
-
-```bash
-"$AG" draft examples/create-sop \
-  --endpoint http://127.0.0.1:18791 \
-  --token demo-token
-```
-
-The command prints the `run_id` and direct Web Trace URL:
-
-```text
-draft registered: run_id=<RUN_ID> status=not_applied view=http://127.0.0.1:18791/trace/live?run=<RUN_ID>
-```
-
-Open `http://127.0.0.1:18791/trace/live` in your browser to inspect:
-
-1. **Top-level Artifact Dependency SVG DAG:** Toggle between **Forward Synthesis (`LR`)** and **Backward Provenance (`BT`)**, inspect bottleneck (`★`), shortest loop (`⚡`), and human `startGate` (`⏸`) markers.
-2. **Stage `Node` Contract & Intra-Stage `Worker` Graph:** Click any stage node to view `contract.description`, `input_bindings`, `startGate` prompts, and sequential/parallel `Worker` Pods.
-3. **Pod Branch Routing & Inline Source Preview:** Inspect `@feat-*` -> `main` branch merge topology and expand `<details>` blocks to read `agents/*.md` prompts and `spec/verify_*.py` scripts inline.
-
----
-
-## 5. Apply Real Inputs to Start Execution
-
-Once you have reviewed the draft topology (and ensured your configured backend CLI, such as `qodercli` or `codex`, is available), bind real input artifacts and transition the Run from `Draft` to `Running`:
-
-```bash
-"$AG" apply <RUN_ID> \
-  --endpoint http://127.0.0.1:18791 \
-  --token demo-token \
+# Run a draft with concrete input files
+agentgenome apply <RUN_ID> \
   --input raw_requirement=examples/create-sop/tests/sample-requirement/raw_requirement.md \
   --input existing_materials=examples/create-sop/tests/sample-requirement/existing_materials.json
-```
 
-Each `--input KEY=FILE` uploads the local file to the SHA256 artifact store, binds `KEY` on the Run, checks optimistic `expected_revision` (CAS), and flips `desired = running`. Both `Scheduler` and `PodController` reconcile immediately via the internal Watch event stream while `/trace/live` updates in real time.
+# Stop the background daemon when no longer needed
+agentgenome stop
+```
 
 ---
 
-## 6. Approve a Human `startGate` (Multi-Stage Workflows)
+## 4. Build from Source (Optional)
 
-Workflows that perform external mutations place a declarative `startGate` on the side-effecting downstream `Node` in `genome.yaml`.
-
-When upstream read-only planning Nodes succeed, the gated `Node` pauses in `Pending` awaiting explicit publisher approval. Inspect the Run state and approve the gate over the REST API:
+If you prefer building from source (requires stable Rust `edition = "2024"` and `git`):
 
 ```bash
-# 1. Inspect the node's current revision from the Run trace
-curl -s http://127.0.0.1:18791/v1/runs/<RUN_ID>/trace \
-  -H "Authorization: Bearer demo-token" | python3 -m json.tool
-
-# 2. Approve the gated node with its current expected_revision
-curl -X POST http://127.0.0.1:18791/v1/nodes/<NODE_ID>/approve \
-  -H "Authorization: Bearer demo-token" \
-  -H "Content-Type: application/json" \
-  -d '{"expected_revision": 1}'
+git clone https://github.com/GinkoAstra/AgentGenome.git
+cd AgentGenome
+cargo build --release --locked --manifest-path rust/Cargo.toml
+./rust/target/release/agentgenome install
 ```
-
----
-
-## HTTP Control Plane Reference
-
-All `/v1/*` endpoints require `Authorization: Bearer <TOKEN>` (publisher token or scoped `agent:<run_id>:<worker_id>:<agent_id>` token). Read-only `/healthz` and `/trace/*` observation routes require no token on loopback.
-
-| Method & Path | Role | Purpose |
-| :--- | :--- | :--- |
-| `GET /healthz` | Public | Liveness check (`{"ok": true}`) |
-| `POST /v1/artifacts` | Publisher | Upload base64 payload and return content-addressed `ArtifactRef` (`sha256`, `size`) |
-| `POST /v1/runs` | Publisher | Create a `Draft` (`draft: true`) or `Running` Run from a `GraphDefinition` |
-| `GET /v1/runs` | Publisher | List recent Runs |
-| `GET /v1/runs/{run_id}` | Publisher | Fetch `Run` (`Spec`, `Status`, `revision`) |
-| `POST /v1/runs/{run_id}/desired` | Publisher | CAS transition `desired` (`draft`, `running`, `paused`, `cancelled`) with optional `inputs` |
-| `POST /v1/nodes/{node_id}/approve` | Publisher | CAS approve a `Node` human `startGate` |
-| `GET /v1/runs/{run_id}/trace` | Publisher | Full `RunTraceProjection` (`Run`, `Nodes`, `Workers`, `Agents`, `recent_events`) |
-| `GET /v1/events` | Publisher | Paginated `DomainEvent` stream (`?run_id=...&after_seq=...&limit=...`) |
-| `GET /v1/memory` | Publisher | Query structured `MemoryIndex` entries for a Run |
-| `POST /v1/agent/tool` | Agent | Scoped gateway for container primitives (`fork`, `diff`, `merge`, `mention`, `expand`, `put_artifact`, `query_memory`, `put_memory`) |
 
 ## Next Steps
 
-- Learn the three-layer execution model in **[Core Concepts](concepts.md)**.
-- Build your own SOP package using **[Package Specification & `create-sop`](package-spec.md)**.
+- Learn the execution model in **[Core Concepts](concepts.md)**.
+- Author custom SOP packages using **[Package Specification & `create-sop`](package-spec.md)**.
 - Explore the **[Live Web Trace Guide](trace.md)** and **[Architecture](architecture.md)**.

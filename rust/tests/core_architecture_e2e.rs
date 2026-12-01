@@ -1291,3 +1291,121 @@ fn compile_create_sop_genome_and_preview_not_applied_in_trace() {
         }));
     }
 }
+
+#[tokio::test]
+async fn multi_host_install_and_mcp_auto_start_daemon_roundtrip() {
+    use agentgenome::cli::daemon::{read_record, stop_daemon};
+    use agentgenome::cli::install::{
+        HostClient, install_for_client, materialize_builtin_packages, uninstall_for_client,
+    };
+    use agentgenome::cli::mcp::handle_rpc_message;
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ag_home = tmp.path().join("ag-home");
+    let fake_exe = std::env::current_exe().unwrap();
+
+    // 1. Embedded `create-sop` materializes cleanly into standalone `~/.agentgenome/packages/create-sop`
+    let pkg_dir = materialize_builtin_packages(&ag_home).unwrap();
+    let compiled =
+        agentgenome::core::protocol::compiler::compile_package(&pkg_dir, None, None).unwrap();
+    assert_eq!(compiled.name, "create-sop");
+    assert_eq!(compiled.graph.nodes.len(), 3);
+
+    // 2. Non-destructive host installation & clean uninstallation across Qoder, Claude, Codex, and Pi
+    for client in [
+        HostClient::Qoder,
+        HostClient::Claude,
+        HostClient::Codex,
+        HostClient::Pi,
+    ] {
+        let cfg_root = tmp.path().join(format!("cfg-{}", client.as_str()));
+        std::fs::create_dir_all(&cfg_root).unwrap();
+        if client == HostClient::Qoder {
+            std::fs::write(
+                cfg_root.join("settings.json"),
+                r#"{"model":"keep-me","mcpServers":{"other":{"command":"echo"}}}"#,
+            )
+            .unwrap();
+        }
+        let touched =
+            install_for_client(client, &fake_exe, Some(&cfg_root), Some(&ag_home)).unwrap();
+        assert!(!touched.is_empty());
+        assert!(cfg_root.join("skills/agentgenome/SKILL.md").is_file());
+        if client == HostClient::Qoder {
+            let v: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(cfg_root.join("settings.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v["model"], "keep-me");
+            assert!(v["mcpServers"]["other"].is_object());
+            assert!(v["mcpServers"]["agentgenome"].is_object());
+        }
+        uninstall_for_client(client, Some(&cfg_root)).unwrap();
+        assert!(!cfg_root.join("skills/agentgenome/SKILL.md").exists());
+    }
+
+    // 3. MCP JSON-RPC initialize + tools/list (pure, does not spawn daemon yet)
+    let init_resp = handle_rpc_message(
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        Some(&ag_home),
+    )
+    .await
+    .unwrap();
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "agentgenome");
+    assert!(read_record(&ag_home).is_none());
+
+    let list_resp = handle_rpc_message(
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        Some(&ag_home),
+    )
+    .await
+    .unwrap();
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "ag_connect"));
+    assert!(tools.iter().any(|t| t["name"] == "ag_draft_package"));
+
+    // 4. If real `agentgenome` binary is built alongside test binary, verify real auto-start + reconnect!
+    let sibling_bin = fake_exe
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("agentgenome"));
+    if let Some(bin) = sibling_bin.filter(|b| b.is_file()) {
+        // Pre-seed a running daemon via `agentgenome up --data-dir` and verify MCP connects (`auto_started == false`)
+        let out = std::process::Command::new(&bin)
+            .arg("up")
+            .arg("--data-dir")
+            .arg(&ag_home)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "agentgenome up failed: {out:?}");
+        assert!(read_record(&ag_home).is_some());
+
+        let conn_resp = handle_rpc_message(
+            &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ag_connect","arguments":{}}}),
+            Some(&ag_home),
+        )
+        .await
+        .unwrap();
+        assert_eq!(conn_resp["result"]["isError"], false);
+        assert_eq!(
+            conn_resp["result"]["structuredContent"]["auto_started"],
+            false
+        );
+
+        let draft_resp = handle_rpc_message(
+            &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ag_draft_package","arguments":{}}}),
+            Some(&ag_home),
+        )
+        .await
+        .unwrap();
+        assert_eq!(draft_resp["result"]["isError"], false);
+        assert_eq!(
+            draft_resp["result"]["structuredContent"]["status"],
+            "not_applied"
+        );
+
+        let stopped = stop_daemon(Some(&ag_home)).await.unwrap();
+        assert!(stopped);
+    }
+}

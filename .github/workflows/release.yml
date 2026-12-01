@@ -1,0 +1,95 @@
+name: Build and Publish Releases
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create or update (e.g. v0.3.0)"
+        required: true
+        default: "v0.3.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: agentgenome-linux-x86_64.tar.gz
+          - label: macos-arm64
+            runner: macos-14
+            target: aarch64-apple-darwin
+            archive: agentgenome-macos-arm64.tar.gz
+          - label: macos-x86_64
+            runner: macos-14
+            target: x86_64-apple-darwin
+            archive: agentgenome-macos-x86_64.tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: |
+          cargo build --release --locked --manifest-path rust/Cargo.toml --target "${{ matrix.target }}"
+
+      - name: Run unit & E2E tests (native targets)
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: |
+          cargo test --release --locked --manifest-path rust/Cargo.toml --target "${{ matrix.target }}"
+
+      - name: Package release archive
+        run: |
+          mkdir -p dist/stage
+          cp "rust/target/${{ matrix.target }}/release/agentgenome" dist/stage/agentgenome
+          cp LICENSE README.md dist/stage/
+          chmod +x dist/stage/agentgenome
+          tar -C dist/stage -czf "dist/${{ matrix.archive }}" agentgenome LICENSE README.md
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: dist/${{ matrix.archive }}
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum agentgenome-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: "AgentGenome ${{ github.event.inputs.tag || github.ref_name }}"
+          generate_release_notes: true
+          files: |
+            release-assets/agentgenome-*.tar.gz
+            release-assets/SHA256SUMS

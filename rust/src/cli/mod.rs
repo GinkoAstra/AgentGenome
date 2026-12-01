@@ -1,6 +1,10 @@
-//! Thin CLI shell: daemon bootstrap, package compiler, draft preview, apply, and `Teacher` launcher.
+//! Thin CLI shell: `/agentgenome` installer, auto-start daemon, MCP stdio bridge,
+//! package compiler, draft preview, apply, and `Teacher` launcher.
 
 pub mod bootstrap;
+pub mod daemon;
+pub mod install;
+pub mod mcp;
 
 use crate::core::client::CoreClient;
 use crate::core::protocol::compiler::compile_package;
@@ -25,6 +29,11 @@ pub fn run(argv: &[String]) -> i32 {
             print_usage();
             0
         }
+        "install" => run_install(&argv[1..]),
+        "uninstall" => run_uninstall(&argv[1..]),
+        "up" | "start" => run_up(&argv[1..]),
+        "stop" => run_stop(&argv[1..]),
+        "mcp" => run_mcp(&argv[1..]),
         "serve" => run_serve(&argv[1..]),
         "health" => run_health(&argv[1..]),
         "compile" => run_compile(&argv[1..]),
@@ -42,6 +51,11 @@ fn print_usage() {
     println!(
         "agentgenome {VERSION}\n\
          usage:\n  \
+           agentgenome install [--client qoder|claude|codex|pi|all] [--config-root DIR] [--data-dir DIR]\n  \
+           agentgenome uninstall [--client qoder|claude|codex|pi|all] [--config-root DIR]\n  \
+           agentgenome up [--data-dir DIR]\n  \
+           agentgenome stop [--data-dir DIR]\n  \
+           agentgenome mcp [--data-dir DIR]\n  \
            agentgenome serve [--data-dir DIR] [--bind ADDR] [--token TOKEN]\n  \
            agentgenome health [--endpoint URL]\n  \
            agentgenome compile <PKG_DIR> [--backend B] [--model M]\n  \
@@ -107,16 +121,134 @@ fn run_compile(args: &[String]) -> i32 {
     }
 }
 
-fn run_draft(args: &[String]) -> i32 {
-    let Some(dir) = positional_first(args) else {
-        eprintln!("usage: agentgenome draft <PKG_DIR> [--endpoint URL] [--token TOKEN]");
-        return 2;
+fn run_install(args: &[String]) -> i32 {
+    let client = flag_value(args, "--client");
+    let cfg_root = flag_value(args, "--config-root").map(Path::new);
+    let data_dir = flag_value(args, "--data-dir").map(Path::new);
+    match install::run_install_cmd(client, cfg_root, data_dir) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("install failed: {e}");
+            1
+        }
+    }
+}
+
+fn run_uninstall(args: &[String]) -> i32 {
+    let client = flag_value(args, "--client");
+    let cfg_root = flag_value(args, "--config-root").map(Path::new);
+    match install::run_uninstall_cmd(client, cfg_root) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("uninstall failed: {e}");
+            1
+        }
+    }
+}
+
+fn run_up(args: &[String]) -> i32 {
+    let data_dir = flag_value(args, "--data-dir").map(PathBuf::from);
+    let Some(rt) = build_runtime() else {
+        return 1;
     };
-    let ep = flag_value(args, "--endpoint").unwrap_or("http://127.0.0.1:18731");
-    let tok = flag_value(args, "--token").unwrap_or("dev-token");
+    rt.block_on(async move {
+        match daemon::ensure_daemon(data_dir.as_deref()).await {
+            Ok(d) => {
+                let mode = if d.auto_started {
+                    "started"
+                } else {
+                    "connected"
+                };
+                println!(
+                    "daemon {mode}: pid={} endpoint={} trace={}/trace/live",
+                    d.record.pid, d.record.endpoint, d.record.endpoint
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("daemon startup failed: {e}");
+                1
+            }
+        }
+    })
+}
+
+fn run_stop(args: &[String]) -> i32 {
+    let data_dir = flag_value(args, "--data-dir").map(PathBuf::from);
+    let Some(rt) = build_runtime() else {
+        return 1;
+    };
+    rt.block_on(async move {
+        match daemon::stop_daemon(data_dir.as_deref()).await {
+            Ok(true) => {
+                println!("daemon stopped");
+                0
+            }
+            Ok(false) => {
+                println!("daemon not running");
+                0
+            }
+            Err(e) => {
+                eprintln!("stop failed: {e}");
+                1
+            }
+        }
+    })
+}
+
+fn run_mcp(args: &[String]) -> i32 {
+    let data_dir = flag_value(args, "--data-dir").map(PathBuf::from);
+    let Some(rt) = build_runtime() else {
+        return 1;
+    };
+    rt.block_on(async move {
+        match mcp::run_mcp_stdio(data_dir.as_deref()).await {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("mcp server error: {e}");
+                1
+            }
+        }
+    })
+}
+
+async fn resolve_cli_client(
+    explicit_ep: Option<&str>,
+    explicit_tok: Option<&str>,
+    explicit_data_dir: Option<&Path>,
+) -> std::result::Result<CoreClient, String> {
+    if let Some(ep) = explicit_ep {
+        let tok = explicit_tok.unwrap_or("dev-token");
+        return CoreClient::new(ep, tok, Duration::from_secs(15)).map_err(|e| e.to_string());
+    }
+    daemon::ensure_daemon(explicit_data_dir)
+        .await
+        .map(|d| d.client)
+        .map_err(|e| e.to_string())
+}
+
+fn run_draft(args: &[String]) -> i32 {
+    let explicit_ep = flag_value(args, "--endpoint");
+    let explicit_tok = flag_value(args, "--token");
+    let explicit_data_dir = flag_value(args, "--data-dir").map(PathBuf::from);
     let backend = flag_value(args, "--backend");
     let model = flag_value(args, "--model");
-    let pkg = match compile_package(Path::new(dir), backend, model) {
+    let pkg_path = match positional_first(args) {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            let Ok(home) = daemon::resolve_home(explicit_data_dir.as_deref()) else {
+                return 1;
+            };
+            match install::materialize_builtin_packages(&home) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("materialize built-in package failed: {e}");
+                    return 1;
+                }
+            }
+        }
+    };
+    let pkg = match compile_package(&pkg_path, backend, model) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("compile failed: {e}");
@@ -127,9 +259,15 @@ fn run_draft(args: &[String]) -> i32 {
         return 1;
     };
     rt.block_on(async move {
-        let Ok(client) = CoreClient::new(ep, tok, Duration::from_secs(10)) else {
-            return 1;
-        };
+        let client =
+            match resolve_cli_client(explicit_ep, explicit_tok, explicit_data_dir.as_deref()).await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("connect failed: {e}");
+                    return 1;
+                }
+            };
         for (_, bytes) in &pkg.blobs {
             if let Err(e) = client.put_artifact(bytes, "application/octet-stream").await {
                 eprintln!("upload mount blob failed: {e}");
@@ -181,8 +319,9 @@ fn run_apply(args: &[String]) -> i32 {
         );
         return 2;
     };
-    let ep = flag_value(args, "--endpoint").unwrap_or("http://127.0.0.1:18731");
-    let tok = flag_value(args, "--token").unwrap_or("dev-token");
+    let explicit_ep = flag_value(args, "--endpoint");
+    let explicit_tok = flag_value(args, "--token");
+    let explicit_data_dir = flag_value(args, "--data-dir").map(PathBuf::from);
     let mut input_files: Vec<(String, PathBuf)> = Vec::new();
     for pair in args.windows(2).filter(|w| w[0] == "--input") {
         let Some((k, p)) = pair[1].split_once('=') else {
@@ -195,9 +334,15 @@ fn run_apply(args: &[String]) -> i32 {
         return 1;
     };
     rt.block_on(async move {
-        let Ok(client) = CoreClient::new(ep, tok, Duration::from_secs(10)) else {
-            return 1;
-        };
+        let client =
+            match resolve_cli_client(explicit_ep, explicit_tok, explicit_data_dir.as_deref()).await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("connect failed: {e}");
+                    return 1;
+                }
+            };
         let mut uploaded = BTreeMap::new();
         for (k, path) in input_files {
             let bytes = match std::fs::read(&path) {
