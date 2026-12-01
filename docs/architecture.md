@@ -103,12 +103,15 @@ Every `Worker` Pod receives an isolated physical namespace managed by `GitNamesp
 - `checkpoint(&ContainerHandle)` / `restore(...)` *(explicitly returns `CapabilityUnsupported` when unsupported by a vendor driver)*
 - `read_log(&ContainerHandle, offset, limit) -> Result<LogPage>`
 
-### Single Shared Event Reducer (`adapter::ir::AgentEvent`)
+### Bidirectional Unified IR (`ToolMcpMount` + `AgentEvent`)
 
-Vendor drivers (`PiDriver`, `CliDriver` for `codex` / `qoder` / `claude`, and `ProgramDriver` for deterministic scripts) implement only thin command builders (including `--allowed-tools` and exact `-m <model>` pinning) and line parsers emitting strongly typed `AgentEvent` variants:
+Vendor drivers (`PiDriver`, `CliDriver` for `codex` / `qoder` / `claude`, and `ProgramDriver` for deterministic scripts) translate between canonical protocol IR and vendor-specific CLI protocols:
+
+- **Downward (`adapter::ir::ToolMcpMount`):** Translates container-scoped `granted_tools` and `host_tools` into isolated vendor flags (`--mcp-config` / `--strict-mcp-config` for Qoder & Claude, `-c mcp_servers...` for Codex, CLI bridge for Pi) backed by `agentgenome agent-mcp`, plus pluggable `WorkspaceMaterializer` (`LocalWorktreeMaterializer`) so containers pass workspace-relative `output_files` paths while `CoreApi` receives SHA256 `ArtifactRef`s.
+- **Upward (`adapter::ir::AgentEvent`):** Parses vendor `stream-json` / JSONL lines into strongly typed events:
 
 ```text
-SessionBound · TurnStarted · AssistantText · Usage · ToolStarted · ToolFinished · TurnCompleted · TurnFailed
+SessionBound · TurnStarted · AssistantText · UsageReported · ToolStarted · ToolFinished · TurnCompleted · TurnFailed
 ```
 
 Event folding into `ContainerObservation` (status transitions, token/tool usage accounting, and sanitized log pagination) is implemented **once** in `adapter::runtime::SharedAgentRuntime`.

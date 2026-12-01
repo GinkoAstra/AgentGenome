@@ -115,6 +115,11 @@ impl AgentToolGateway {
 
         let worker = self.api.get_worker(worker_id)?;
         let agent = self.api.get_agent(agent_id)?;
+        if worker.spec.run_id != run_id || agent.spec.worker_id != worker.meta.id {
+            return Err(Error::unauthorized(
+                "actor run/worker/agent hierarchy mismatch",
+            ));
+        }
         let name = call.tool_name();
         let pod_allows = worker.spec.permissions.allowed_tools.contains("*")
             || worker.spec.permissions.allowed_tools.contains(name);

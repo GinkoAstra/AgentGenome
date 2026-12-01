@@ -1,17 +1,22 @@
-//! Thin vendor drivers (`PiDriver`, `CliDriver` for Codex/Qoder/Claude, `ProgramDriver`)
-//! translating vendor wire protocols into unified `adapter::ir::AgentEvent`.
+//! Thin vendor drivers (`PiDriver`, `CliDriver` for Codex/Qoder/Claude, `ProgramDriver`):
+//! - Downward: translates canonical `ContainerStartSpec` + `ToolMcpMount` IR into vendor CLI flags.
+//! - Upward: translates vendor `stream-json` / JSONL lines into unified `adapter::ir::AgentEvent`.
 
-use crate::adapter::ir::{AgentEvent, DriverLaunch, VendorDriver};
+use crate::adapter::ir::{AgentEvent, DriverLaunch, ToolMcpMount, VendorDriver};
 use crate::core::protocol::Result;
 use crate::core::protocol::cri::{ContainerStartSpec, RuntimeCapabilities, TurnInput};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-fn build_prompt_payload(spec: &ContainerStartSpec, input: &TurnInput) -> String {
+fn build_prompt_payload(
+    spec: &ContainerStartSpec,
+    input: &TurnInput,
+    cli_tool_fallback: Option<&ToolMcpMount>,
+) -> String {
     let b = &spec.bootstrap;
     let mut buf = format!(
-        "# Pod Goal\n{}\n\n# Sandbox & IO Contract\nbranch={} peers={:?}\nwrite_paths={:?}\nio.inputs={:?}\nio.outputs={:?}\nis_merger={} stage_required_outputs_across_pods={:?}\n\n# Agent Instructions\n{}\n\n# Incoming Mail\n",
+        "# Pod Goal\n{}\n\n# Sandbox & IO Contract\nbranch={} peers={:?}\nwrite_paths={:?}\nio.inputs={:?}\nio.outputs={:?}\nis_merger={} stage_required_outputs_across_pods={:?}\ngranted_primitives={:?}\n",
         b.worker_goal,
         b.mount_branch,
         b.pod_peers,
@@ -20,8 +25,18 @@ fn build_prompt_payload(spec: &ContainerStartSpec, input: &TurnInput) -> String 
         b.io_outputs,
         b.is_merger,
         b.node_required_outputs,
-        spec.instructions,
+        spec.granted_tools,
     );
+    if let Some(tm) = cli_tool_fallback {
+        buf.push_str(&format!(
+            "\n# Pod Primitives CLI Bridge\nInvoke granted Pod primitives via: `{}` agent-tool <tool_name> '<json_args>'\n",
+            tm.executable.display()
+        ));
+    }
+    buf.push_str(&format!(
+        "\n# Agent Instructions\n{}\n\n# Incoming Mail\n",
+        spec.instructions
+    ));
     for msg in &input.messages {
         buf.push_str(&format!(
             "- [seq={}] from @{}: {}\n",
@@ -45,6 +60,18 @@ fn common_env(spec: &ContainerStartSpec) -> BTreeMap<String, String> {
         (
             "AGENTGENOME_AGENT_ID".into(),
             spec.agent_id.as_str().to_owned(),
+        ),
+        (
+            "AGENTGENOME_WORKTREE".into(),
+            spec.worktree_path.as_str().to_owned(),
+        ),
+        (
+            "AGENTGENOME_MOUNT_BRANCH".into(),
+            spec.bootstrap.mount_branch.as_str().to_owned(),
+        ),
+        (
+            "AGENTGENOME_GRANTED_TOOLS".into(),
+            spec.granted_tools.join(","),
         ),
     ]);
     if let Some(ep) = spec.tool_endpoint.as_deref() {
@@ -82,8 +109,26 @@ impl VendorDriver for PiDriver {
         spec: &ContainerStartSpec,
         input: &TurnInput,
         session_ref: Option<&str>,
+        tool_mount: Option<&ToolMcpMount>,
     ) -> Result<DriverLaunch> {
-        let mut args = vec!["--print".into(), "--mode".into(), "json".into()];
+        let mut args = vec![
+            "--print".into(),
+            "--mode".into(),
+            "json".into(),
+            "--no-extensions".into(),
+            "--no-context-files".into(),
+        ];
+        if spec.host_tools.is_empty() {
+            args.push("--no-builtin-tools".into());
+        } else {
+            let lowered: Vec<String> = spec
+                .host_tools
+                .iter()
+                .map(|t| t.to_ascii_lowercase())
+                .collect();
+            args.push("--tools".into());
+            args.push(lowered.join(","));
+        }
         if let Some(m) = spec.model.as_deref().or(self.model.as_deref()) {
             args.push("--model".into());
             args.push(m.to_owned());
@@ -96,15 +141,16 @@ impl VendorDriver for PiDriver {
             program: PathBuf::from(&self.executable),
             args,
             env: common_env(spec),
-            stdin_payload: build_prompt_payload(spec, input),
+            stdin_payload: build_prompt_payload(spec, input, tool_mount),
         })
     }
 
     fn parse_event_line(&self, line: &str) -> Option<AgentEvent> {
         let v: Value = serde_json::from_str(line).ok()?;
-        match v.get("type")?.as_str()? {
+        let kind = v.get("type")?.as_str()?;
+        match kind {
             "session" => Some(AgentEvent::SessionBound {
-                session_id: v.get("session_id")?.as_str()?.to_owned(),
+                session_id: v.get("id")?.as_str()?.to_owned(),
             }),
             "tool_execution_start" => Some(AgentEvent::ToolStarted {
                 call_id: v
@@ -206,8 +252,9 @@ impl VendorDriver for CliDriver {
         spec: &ContainerStartSpec,
         input: &TurnInput,
         session_ref: Option<&str>,
+        tool_mount: Option<&ToolMcpMount>,
     ) -> Result<DriverLaunch> {
-        let mut args = build_cli_args(self.vendor, session_ref, &spec.host_tools);
+        let mut args = build_cli_args(self.vendor, session_ref, &spec.host_tools, tool_mount);
         if let Some(m) = spec.model.as_deref().or(self.model.as_deref()) {
             args.push("-m".into());
             args.push(m.to_owned());
@@ -216,35 +263,176 @@ impl VendorDriver for CliDriver {
             program: PathBuf::from(&self.executable),
             args,
             env: common_env(spec),
-            stdin_payload: build_prompt_payload(spec, input),
+            stdin_payload: build_prompt_payload(spec, input, None),
         })
     }
 
     fn parse_event_line(&self, line: &str) -> Option<AgentEvent> {
-        let v: Value = serde_json::from_str(line).ok()?;
-        match v.get("type")?.as_str()? {
-            "thread.started" => Some(AgentEvent::SessionBound {
-                session_id: v.get("thread_id")?.as_str()?.to_owned(),
-            }),
-            "system" | "init" => {
-                v.get("session_id")
-                    .and_then(Value::as_str)
-                    .map(|s| AgentEvent::SessionBound {
-                        session_id: s.to_owned(),
-                    })
+        self.parse_event_lines(line).into_iter().next()
+    }
+
+    fn parse_event_lines(&self, line: &str) -> Vec<AgentEvent> {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        let Some(kind) = v.get("type").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        match kind {
+            "thread.started" => {
+                if let Some(tid) = v.get("thread_id").and_then(Value::as_str) {
+                    out.push(AgentEvent::SessionBound {
+                        session_id: tid.to_owned(),
+                    });
+                }
             }
-            "result" | "turn.completed" => Some(AgentEvent::TurnCompleted {
-                summary: v.get("result").and_then(Value::as_str).map(str::to_owned),
-            }),
-            "error" | "turn.failed" => Some(AgentEvent::TurnFailed {
-                message: v
+            "system" | "init" => {
+                if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
+                    out.push(AgentEvent::SessionBound {
+                        session_id: sid.to_owned(),
+                    });
+                }
+            }
+            "assistant" => {
+                if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
+                    out.push(AgentEvent::SessionBound {
+                        session_id: sid.to_owned(),
+                    });
+                }
+                if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
+                    for b in blocks {
+                        match b.get("type").and_then(Value::as_str) {
+                            Some("tool_use") => {
+                                let id = b.get("id").and_then(Value::as_str).unwrap_or("call");
+                                let name = b.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                out.push(AgentEvent::ToolStarted {
+                                    call_id: id.to_owned(),
+                                    tool_name: name.to_owned(),
+                                });
+                            }
+                            Some("text") => {
+                                if let Some(txt) = b.get("text").and_then(Value::as_str) {
+                                    out.push(AgentEvent::AssistantText {
+                                        text: txt.to_owned(),
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "user" => {
+                if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
+                    for b in blocks {
+                        if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                            let id = b
+                                .get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("call");
+                            let is_err =
+                                b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                            out.push(AgentEvent::ToolFinished {
+                                call_id: id.to_owned(),
+                                tool_name: "tool".into(),
+                                ok: !is_err,
+                                error: None,
+                            });
+                        }
+                    }
+                }
+            }
+            "item.started" => {
+                if let Some(item) = v.get("item") {
+                    let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
+                    if matches!(itype, "mcp_tool_call" | "command_execution") {
+                        let id = item.get("id").and_then(Value::as_str).unwrap_or("call");
+                        let name = item
+                            .get("tool")
+                            .or_else(|| item.get("command"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(itype);
+                        out.push(AgentEvent::ToolStarted {
+                            call_id: id.to_owned(),
+                            tool_name: name.to_owned(),
+                        });
+                    }
+                }
+            }
+            "item.completed" => {
+                if let Some(item) = v.get("item") {
+                    let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
+                    match itype {
+                        "mcp_tool_call" | "command_execution" => {
+                            let id = item.get("id").and_then(Value::as_str).unwrap_or("call");
+                            let ok = item.get("status").and_then(Value::as_str) != Some("failed");
+                            out.push(AgentEvent::ToolFinished {
+                                call_id: id.to_owned(),
+                                tool_name: itype.to_owned(),
+                                ok,
+                                error: None,
+                            });
+                        }
+                        "agent_message" => {
+                            if let Some(txt) = item.get("text").and_then(Value::as_str) {
+                                out.push(AgentEvent::AssistantText {
+                                    text: txt.to_owned(),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "result" | "turn.completed" => {
+                if let Some(tokens) = extract_usage_tokens(&v) {
+                    out.push(AgentEvent::UsageReported {
+                        provider_calls: Some(1),
+                        tokens: Some(tokens),
+                    });
+                }
+                let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                if is_err {
+                    let msg = v
+                        .get("result")
+                        .or_else(|| v.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("cli turn returned error")
+                        .to_owned();
+                    out.push(AgentEvent::TurnFailed { message: msg });
+                } else {
+                    out.push(AgentEvent::TurnCompleted {
+                        summary: v.get("result").and_then(Value::as_str).map(str::to_owned),
+                    });
+                }
+            }
+            "error" | "turn.failed" => {
+                let message = v
                     .get("message")
+                    .or_else(|| v.pointer("/error/message"))
                     .and_then(Value::as_str)
                     .unwrap_or("cli turn failed")
-                    .to_owned(),
-            }),
-            _ => None,
+                    .to_owned();
+                out.push(AgentEvent::TurnFailed { message });
+            }
+            _ => {}
         }
+        out
+    }
+}
+
+fn extract_usage_tokens(v: &Value) -> Option<u64> {
+    let u = v.get("usage")?;
+    if let Some(total) = u.get("total_tokens").and_then(Value::as_u64) {
+        return Some(total);
+    }
+    let inp = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+    if inp > 0 || out > 0 {
+        Some(inp.saturating_add(out))
+    } else {
+        None
     }
 }
 
@@ -252,10 +440,25 @@ fn build_cli_args(
     vendor: CliVendor,
     session_ref: Option<&str>,
     host_tools: &[String],
+    tool_mount: Option<&ToolMcpMount>,
 ) -> Vec<String> {
     match vendor {
         CliVendor::Codex => {
             let mut a = vec!["exec".into()];
+            if let Some(tm) = tool_mount {
+                let cmd_str =
+                    serde_json::to_string(&tm.executable.display().to_string()).unwrap_or_default();
+                let args_str = serde_json::to_string(&tm.args).unwrap_or_default();
+                a.push("-c".into());
+                a.push(format!("mcp_servers.{}.command={cmd_str}", tm.server_name));
+                a.push("-c".into());
+                a.push(format!("mcp_servers.{}.args={args_str}", tm.server_name));
+                for (k, v) in &tm.env {
+                    let val_str = serde_json::to_string(v).unwrap_or_default();
+                    a.push("-c".into());
+                    a.push(format!("mcp_servers.{}.env.{k}={val_str}", tm.server_name));
+                }
+            }
             if let Some(s) = session_ref {
                 a.push("resume".into());
                 a.push(s.to_owned());
@@ -276,9 +479,21 @@ fn build_cli_args(
                 a.push("--resume".into());
                 a.push(s.to_owned());
             }
-            for tool in host_tools {
+            if host_tools.is_empty() {
+                a.push("--tools".into());
+                a.push(String::new());
+            } else {
+                for tool in host_tools {
+                    a.push("--allowed-tools".into());
+                    a.push(tool.as_str().to_owned());
+                }
+            }
+            if let Some(tm) = tool_mount {
+                a.push("--mcp-config".into());
+                a.push(tm.mcp_config_file.display().to_string());
+                a.push("--strict-mcp-config".into());
                 a.push("--allowed-tools".into());
-                a.push(tool.as_str().to_owned());
+                a.push(format!("mcp__{}__*", tm.server_name));
             }
             a
         }
@@ -288,6 +503,8 @@ fn build_cli_args(
                 "--verbose".into(),
                 "--output-format".into(),
                 "stream-json".into(),
+                "--permission-mode".into(),
+                "bypassPermissions".into(),
             ];
             if let Some(s) = session_ref {
                 a.push("--resume".into());
@@ -296,6 +513,12 @@ fn build_cli_args(
             for tool in host_tools {
                 a.push("--allowedTools".into());
                 a.push(tool.as_str().to_owned());
+            }
+            if let Some(tm) = tool_mount {
+                a.push("--mcp-config".into());
+                a.push(tm.mcp_config_file.display().to_string());
+                a.push("--allowedTools".into());
+                a.push(format!("mcp__{}__*", tm.server_name));
             }
             a
         }
@@ -329,6 +552,7 @@ impl VendorDriver for ProgramDriver {
         spec: &ContainerStartSpec,
         input: &TurnInput,
         session_ref: Option<&str>,
+        _tool_mount: Option<&ToolMcpMount>,
     ) -> Result<DriverLaunch> {
         let stdin_payload = serde_json::to_string(&serde_json::json!({
             "spec": spec,

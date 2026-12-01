@@ -73,6 +73,35 @@ impl CoreClient {
         decode_response(resp).await
     }
 
+    pub async fn get_artifact(&self, reference: &ArtifactRef) -> Result<Vec<u8>> {
+        reference.validate()?;
+        let resp = self
+            .http
+            .get(format!(
+                "{}/v1/artifacts/{}?size={}",
+                self.endpoint, reference.sha256, reference.size
+            ))
+            .header(AUTHORIZATION, self.bearer())
+            .send()
+            .await
+            .map_err(|e| Error::new(ErrorCode::Io, e.to_string()))?;
+        if resp.status().is_success() {
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| Error::new(ErrorCode::Io, e.to_string()))?;
+            if bytes.len() as u64 != reference.size {
+                return Err(Error::internal(format!(
+                    "artifact size mismatch for {}",
+                    reference.id
+                )));
+            }
+            Ok(bytes.to_vec())
+        } else {
+            decode_response(resp).await
+        }
+    }
+
     pub async fn create_run(
         &self,
         graph: GraphDefinition,

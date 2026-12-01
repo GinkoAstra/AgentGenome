@@ -152,3 +152,10 @@ pub trait NamespaceManager: Send + Sync {
 pub trait TraceObserver: Send + Sync {
     fn run_projection_json(&self, run_id: &str) -> Result<String>;
 }
+
+/// Pluggable workspace file materialization port: resolves logical Pod output paths
+/// (e.g. `out/package.tar.gz`) into raw bytes + media type so the Core API protocol stays
+/// bound strictly to content-addressed `ArtifactRef` while storage backends remain swappable.
+pub trait WorkspaceMaterializer: Send + Sync {
+    fn read_output(&self, workspace_root: &Path, logical_path: &str) -> Result<(Vec<u8>, String)>;
+}

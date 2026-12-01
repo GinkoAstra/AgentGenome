@@ -23,6 +23,7 @@ pub struct CompiledPackage {
     pub description: String,
     pub backend: String,
     pub model: String,
+    pub has_pinned_runtime: bool,
     pub require_exact_model: bool,
     pub declared_inputs: Vec<String>,
     pub graph: GraphDefinition,
@@ -56,6 +57,7 @@ fn default_ver() -> String {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawGenomeSpec {
+    #[serde(default)]
     runtime: RawRuntime,
     #[serde(default)]
     quota: RawQuota,
@@ -70,17 +72,15 @@ fn default_parallel() -> usize {
     4
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawRuntime {
-    backend: String,
-    model: String,
-    #[serde(default = "default_true")]
-    require_exact_model: bool,
-}
-
-fn default_true() -> bool {
-    true
+    #[serde(default)]
+    backend: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    require_exact_model: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -309,12 +309,67 @@ pub fn compile_package(
     }
     ensure_nonempty_tests_dir(pkg_dir)?;
 
-    let backend = backend_override
-        .unwrap_or(doc.spec.runtime.backend.as_str())
-        .to_owned();
-    let model = model_override
-        .unwrap_or(doc.spec.runtime.model.as_str())
-        .to_owned();
+    let raw_rt_backend = doc
+        .spec
+        .runtime
+        .backend
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_rt_model = doc
+        .spec
+        .runtime
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if raw_rt_backend.is_some_and(|s| s.eq_ignore_ascii_case("auto"))
+        || raw_rt_model.is_some_and(|s| s.eq_ignore_ascii_case("auto"))
+        || backend_override.is_some_and(|s| s.trim().eq_ignore_ascii_case("auto"))
+        || model_override.is_some_and(|s| s.trim().eq_ignore_ascii_case("auto"))
+    {
+        return Err(Error::invalid(
+            "`auto` runtime backend or model fallback is forbidden",
+        ));
+    }
+
+    let pinned_backend = raw_rt_backend;
+    let pinned_model = raw_rt_model;
+    let require_exact_model = doc
+        .spec
+        .runtime
+        .require_exact_model
+        .unwrap_or_else(|| pinned_model.is_some());
+    if require_exact_model && pinned_model.is_none() {
+        return Err(Error::invalid(
+            "`spec.runtime.requireExactModel: true` requires a non-empty `spec.runtime.model`",
+        ));
+    }
+
+    let clean_b_ovr = backend_override.map(str::trim).filter(|s| !s.is_empty());
+    let clean_m_ovr = model_override.map(str::trim).filter(|s| !s.is_empty());
+    if require_exact_model {
+        if let (Some(pb), Some(ob)) = (pinned_backend, clean_b_ovr)
+            && pb != ob
+        {
+            return Err(Error::invalid(format!(
+                "package pins runtime backend `{pb}` (`requireExactModel: true`); cannot override with `{ob}`"
+            )));
+        }
+        if let (Some(pm), Some(om)) = (pinned_model, clean_m_ovr)
+            && pm != om
+        {
+            return Err(Error::invalid(format!(
+                "package pins exact model `{pm}` (`requireExactModel: true`); cannot override with `{om}`"
+            )));
+        }
+    }
+
+    let has_pinned_runtime =
+        pinned_backend.is_some() || pinned_model.is_some() || require_exact_model;
+
+    let backend = clean_b_ovr.or(pinned_backend).unwrap_or("qoder").to_owned();
+    let resolved_model: Option<String> = clean_m_ovr.or(pinned_model).map(str::to_owned);
     let run_inputs: BTreeSet<&str> = doc.spec.io.inputs.iter().map(String::as_str).collect();
     let node_outputs: BTreeMap<String, BTreeSet<String>> = doc
         .spec
@@ -340,7 +395,7 @@ pub fn compile_package(
             pkg_dir,
             rn,
             &backend,
-            &model,
+            resolved_model.as_deref(),
             &run_inputs,
             &node_outputs,
             &mut blob_map,
@@ -363,8 +418,9 @@ pub fn compile_package(
         version: doc.metadata.version,
         description: doc.metadata.description,
         backend,
-        model,
-        require_exact_model: doc.spec.runtime.require_exact_model,
+        model: resolved_model.unwrap_or_default(),
+        has_pinned_runtime,
+        require_exact_model,
         declared_inputs: doc.spec.io.inputs,
         graph,
         blobs: blob_map.into_values().collect(),
@@ -390,7 +446,7 @@ fn compile_node(
     pkg_dir: &Path,
     rn: RawNode,
     default_backend: &str,
-    default_model: &str,
+    default_model: Option<&str>,
     run_inputs: &BTreeSet<&str>,
     node_outputs: &BTreeMap<String, BTreeSet<String>>,
     blobs: &mut BTreeMap<String, (ArtifactRef, Vec<u8>)>,
@@ -477,7 +533,7 @@ fn compile_worker(
     pkg_dir: &Path,
     rw: RawWorker,
     default_backend: &str,
-    default_model: &str,
+    default_model: Option<&str>,
     verifier_mount: Option<&(String, ArtifactRef)>,
     blobs: &mut BTreeMap<String, (ArtifactRef, Vec<u8>)>,
 ) -> Result<WorkerTemplate> {
@@ -536,6 +592,7 @@ fn compile_worker(
         mounts,
         agents,
         routing,
+        max_unsealed_idle_nudges: Some(2),
     })
 }
 
@@ -544,7 +601,7 @@ fn compile_agent_binding(
     worker_id: &str,
     ab: RawAgentBinding,
     default_backend: &str,
-    default_model: &str,
+    default_model: Option<&str>,
     perms: &PermissionSet,
     routing: &PodRoutingPolicy,
 ) -> Result<AgentTemplate> {
@@ -596,12 +653,15 @@ fn compile_agent_binding(
         role: fm.role,
         backend_ref: ab
             .backend_override
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| default_backend.to_owned()),
         agent_ref: format!("agent:{}", fm.name),
-        model: Some(
-            ab.model_override
-                .unwrap_or_else(|| default_model.to_owned()),
-        ),
+        model: ab
+            .model_override
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| default_model.map(str::to_owned)),
         instructions: body,
         mount_branch: ab.mount_branch,
         host_tools: fm.host_tools,

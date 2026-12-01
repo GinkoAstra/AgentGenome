@@ -48,6 +48,11 @@ pub struct UploadArtifactRequest {
     pub content_base64: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct DownloadArtifactQuery {
+    pub size: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunDesiredRequest {
     pub desired: DesiredRunState,
@@ -186,6 +191,7 @@ pub fn build_router(state: ServerState, extra_routes: Option<Router>) -> Router 
     let core_routes = Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/artifacts", post(upload_artifact))
+        .route("/v1/artifacts/{sha256}", get(download_artifact))
         .route("/v1/runs", post(create_run).get(list_runs))
         .route("/v1/runs/{run_id}", get(get_run))
         .route("/v1/runs/{run_id}/desired", post(set_run_desired))
@@ -214,9 +220,9 @@ fn auth_actor(headers: &HeaderMap, expected_pub: &str) -> Result<Actor> {
     if token == expected_pub {
         return Ok(Actor::publisher("publisher"));
     }
-    if let Some(rest) = token.strip_prefix("agent:") {
-        let parts: Vec<&str> = rest.splitn(3, ':').collect();
-        if parts.len() == 3 {
+    if let Some(rest) = token.strip_prefix("agent|") {
+        let parts: Vec<&str> = rest.splitn(3, '|').collect();
+        if parts.len() == 3 && parts.iter().all(|p| !p.is_empty()) {
             return Ok(Actor::agent(parts[0], parts[1], parts[2]));
         }
     }
@@ -257,6 +263,41 @@ async fn upload_artifact(
     .map_err(|e| Error::internal(e.to_string()))
     .and_then(|r| r);
     into_resp(res)
+}
+
+async fn download_artifact(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(raw_sha): AxumPath<String>,
+    Query(q): Query<DownloadArtifactQuery>,
+) -> Response {
+    let actor = match auth_actor(&headers, &st.publisher_token) {
+        Ok(a) => a,
+        Err(e) => return into_resp::<String>(Err(e)),
+    };
+    let hex = raw_sha
+        .strip_prefix("sha256:")
+        .unwrap_or(raw_sha.as_str())
+        .to_owned();
+    let reference = ArtifactRef {
+        id: format!("sha256:{hex}"),
+        sha256: hex,
+        size: q.size,
+        media_type: "application/octet-stream".into(),
+    };
+    let res = tokio::task::spawn_blocking(move || st.api.get_artifact(&actor, &reference))
+        .await
+        .map_err(|e| Error::internal(e.to_string()))
+        .and_then(|r| r);
+    match res {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [("content-type", "application/octet-stream")],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => into_resp::<String>(Err(e)),
+    }
 }
 
 async fn create_run(

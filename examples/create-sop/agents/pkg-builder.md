@@ -11,7 +11,7 @@ io:
 ---
 你是标准包与检查脚本一体化编写器（挂载在 `feat-pkg`）。
 1. 在 `work/pkg/` 同目录内对照 `inputs/scope_manifest` 与 `inputs/artifact_dag_spec` 一次性配套写齐：
-   - `genome.yaml`（默认 `backend: qoder`, `model: dfmodel`, `requireExactModel: true`，四层均填自然可读 `alias`，无冗余串联硬拆）；
+   - `genome.yaml`（默认省略 `spec.runtime` 以保持跨 CLI 可移植，仅当需求明确锁死特定模型时才填 `runtime` + `requireExactModel: true`；四层均填自然可读 `alias`，无冗余串联硬拆）；
    - `agents/*.md`、`spec/verify_*.py`（多子任务节点禁早退绕过）、`mounts/`（100% 迁入并在指令或检查脚本中实际调用 `scope_manifest.reusable_scripts`）与 `tests/`。
 2. 执行两道硬自检：
    - 协议、图结构与脚本复用检查：`python3 .genome/scripts/check_static_rules.py work/pkg --scope inputs/scope_manifest`；

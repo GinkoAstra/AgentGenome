@@ -2,9 +2,8 @@
 //! Consumes `IntentRecord` by value to eliminate redundant cloning.
 
 use super::Scheduler;
-use crate::core::protocol::Result;
 use crate::core::protocol::entities::{
-    BranchSpec, DesiredState, JoinRule, PendingMergeSpec, WorkerTemplate,
+    AgentPhase, BranchSpec, DesiredState, JoinRule, PendingMergeSpec, WorkerTemplate,
 };
 use crate::core::protocol::graph::validate_worker_templates;
 use crate::core::protocol::model::{ArtifactRef, new_id, now_rfc3339};
@@ -12,6 +11,7 @@ use crate::core::protocol::primitives::{
     IntentRecord, MailDeliveryAction, MailEnvelope, MemoryEntry, MentionTarget, PrimitiveIntent,
     SignalImpact, classify_signal,
 };
+use crate::core::protocol::{ErrorCode, Result};
 use std::collections::BTreeMap;
 
 impl Scheduler {
@@ -20,17 +20,58 @@ impl Scheduler {
         if pending.is_empty() {
             return Ok(false);
         }
+        let mut any_applied = false;
         for record in pending {
+            // Turn-boundary safe handoff: never apply Pod intents while sender is mid-turn,
+            // and discard intents from turns that failed sandbox or exited with unknown tool state.
+            let sender_id = match &record.intent {
+                PrimitiveIntent::Fork { from_agent_id, .. }
+                | PrimitiveIntent::Merge { from_agent_id, .. }
+                | PrimitiveIntent::Mention { from_agent_id, .. }
+                | PrimitiveIntent::Expand { from_agent_id, .. } => from_agent_id.as_str(),
+            };
+            if let Ok(sender) = self.api.get_agent(sender_id) {
+                if matches!(
+                    sender.status.phase,
+                    AgentPhase::Starting | AgentPhase::Active
+                ) {
+                    continue;
+                }
+                if matches!(
+                    sender.status.phase,
+                    AgentPhase::Failed | AgentPhase::Unknown
+                ) {
+                    self.api.resolve_intent(
+                        &self.actor(),
+                        &record.intent_id,
+                        Some("discarded: sender turn failed sandbox or execution check"),
+                    )?;
+                    any_applied = true;
+                    continue;
+                }
+            }
             let intent_id = record.intent_id.as_str().to_owned();
             match self.apply_single_intent(record) {
-                Ok(()) => self.api.resolve_intent(&self.actor(), &intent_id, None)?,
+                Ok(()) => {
+                    self.api.resolve_intent(&self.actor(), &intent_id, None)?;
+                    any_applied = true;
+                }
+                Err(err)
+                    if matches!(
+                        err.code,
+                        ErrorCode::RevisionConflict | ErrorCode::Io | ErrorCode::Busy
+                    ) =>
+                {
+                    return Err(err);
+                }
                 Err(err) => {
                     self.api
                         .resolve_intent(&self.actor(), &intent_id, Some(&err.message))?;
+                    any_applied = true;
                 }
             }
         }
-        Ok(true)
+        Ok(any_applied)
     }
 
     fn apply_single_intent(&self, record: IntentRecord) -> Result<()> {
@@ -160,6 +201,7 @@ impl Scheduler {
         let rev = worker.meta.revision;
         worker.spec.pending_merge = Some(PendingMergeSpec {
             request_id,
+            from_agent_id: from_agent_id.to_owned(),
             source_branch,
             target_branch,
             expected_main_rev,

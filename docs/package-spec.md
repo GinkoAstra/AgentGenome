@@ -65,6 +65,8 @@ metadata:
   version: 0.1.0
   description: "Minimal branch fix followed by independent stop-that-shit read-only review and merge gate"
 spec:
+  # Optional: omit `runtime` in portable SOPs to bind the runner's `~/.agentgenome/runtime.json` profile;
+  # specify `runtime` + `requireExactModel: true` only when pinning an exact vendor/model.
   runtime:
     backend: qoder               # pi | codex | qoder | claude | program
     model: dfmodel

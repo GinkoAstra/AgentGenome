@@ -1,6 +1,9 @@
 # Quickstart
 
-AgentGenome is designed to run directly from inside your existing AI CLI (**Claude Code**, **Qoder**, **Codex**, or **Pi**) with **zero manual server setup**.
+AgentGenome runs directly from inside your existing AI CLI (**Claude Code**, **Qoder**, **Codex**, or **Pi**) with **zero manual server setup**, organized around three orthogonal concepts:
+- **`Package` (`~/.agentgenome/packages/<name>`):** Reusable, statically verified SOP definitions (`create-sop` is pre-installed).
+- **`Run` (`not_applied -> running -> succeeded`):** An execution instance with a `0`-token visual draft, `⏸` human gates, and branch sandboxes.
+- **`Artifact` (`put` ↔ `export`):** SHA256-verified inputs and deliverables.
 
 ---
 
@@ -10,66 +13,117 @@ AgentGenome is designed to run directly from inside your existing AI CLI (**Clau
 curl -fsSL https://raw.githubusercontent.com/GinkoAstra/AgentGenome/main/install.sh | sh
 ```
 
-Supported prebuilt platforms:
-- **macOS (Apple Silicon `arm64`)**
-- **macOS (Intel `x86_64`)**
-- **Linux (`x86_64`)**
+Supported prebuilt platforms: **macOS (`arm64` & `x86_64`)** and **Linux (`x86_64`)**.
 
-What the installer does:
-1. Downloads the prebuilt `agentgenome` binary from [GitHub Releases](https://github.com/GinkoAstra/AgentGenome/releases) and verifies its `SHA256SUMS` digest.
-2. Installs `agentgenome` to `~/.local/bin/agentgenome` and unpacks the built-in [`create-sop`](../examples/create-sop/genome.yaml) meta-workflow into `~/.agentgenome/packages/create-sop`.
-3. Non-destructively registers the `/agentgenome` entry and MCP bridge into your detected AI CLIs (`~/.claude`, `~/.qoder`, `~/.codex`, `~/.pi/agent`).
+What the installer sets up:
+1. Verifies `SHA256SUMS` and installs `agentgenome` to `~/.local/bin/agentgenome`.
+2. Materializes the built-in [`create-sop`](../examples/create-sop/genome.yaml) package into `~/.agentgenome/packages/create-sop` and records your host `RuntimeProfile` (`~/.agentgenome/runtime.json`).
+3. Non-destructively registers `/agentgenome` and its MCP bridge into your detected AI CLIs (`~/.claude`, `~/.qoder`, `~/.codex`, `~/.pi/agent`).
 
-*(To target a single CLI explicitly, pass `-- --client qoder`, `claude`, `codex`, or `pi`.)*
+*(To bind a specific default CLI explicitly, pass `sh -s -- --client claude`, `codex`, `qoder`, or `pi`.)*
 
 ---
 
-## 2. Activate `/agentgenome` Inside Your AI CLI
+## 2. Walkthrough: Create, Inspect & Reuse Your Own SOP (`release-guard`)
 
-Open a new session in **Claude Code**, **Qoder (`qodercli`)**, **Codex**, or **Pi**, and enter:
+### Step 1 · Activate `/agentgenome` & Create Your SOP (`create-sop` → `Package`)
+
+Open a session in **Claude Code**, **Qoder**, **Codex**, or **Pi**, and enter:
 
 ```text
 /agentgenome
 ```
 
-### What happens automatically:
-1. **Connect or Auto-Start:** `/agentgenome` checks your local AgentGenome daemon (`~/.agentgenome`). If it is already running, it connects immediately; if not, it **automatically starts the persistent background daemon** and returns your clickable **Live Web Trace** URL (`http://127.0.0.1:18731/trace/live`).
-2. **Preview at 0 Token Cost (`Draft`):** Ask `/agentgenome` to preview `create-sop` or any SOP directory. It registers a `not_applied` draft and gives you a direct `/trace/live?run=<RUN_ID>` link to inspect the 5-column SVG dependency graph, bottlenecks (`★`), human gates (`⏸`), prompts, and check scripts before spending a single token.
-3. **Create & Run Verified SOPs:** Describe a repeatable workflow in plain language (pointing to any existing scripts you want reused). `/agentgenome` compiles, previews, runs isolated branch pods, pauses at `⏸ startGate` checkpoints for your confirmation, and verifies outputs automatically.
+`/agentgenome` connects to your local daemon (or **auto-starts it in the background**) and prints your Live Web Trace URL (`http://127.0.0.1:18731/trace/live`). Now describe a repeatable task in plain English:
 
-Closing your CLI session **never terminates** active Runs—reconnect anytime with `/agentgenome` or inspect `/trace/live` in your browser.
+```text
+Create a reusable `release-guard` SOP:
+1. Run a read-only scan for leaked secrets and execute `./scripts/check_changelog.py`.
+2. Pause for my confirmation before creating any release bundle.
+3. Build the release tarball and verify its SHA256 checksum.
+```
+
+Behind the scenes, `/agentgenome` runs `create-sop`, which:
+- Extracts numbered rules and verifies `100%` script mounting/reuse (`./scripts/check_changelog.py`).
+- Synthesizes a minimal 2-stage DAG (`audit_report` → `⏸ startGate` → `verified_bundle`).
+- Self-tests every generated `spec/verify_*.py` script against both passing and rule-violating fixtures (`mutation_score == 1.0`).
+- Installs the verified package into **`~/.agentgenome/packages/release-guard`** (`ag_install_package`) and registers a `not_applied` preview draft.
+
+### Step 2 · Inspect the Plan at `0` Tokens (`Package` → Draft `Run`)
+
+Before spending a single execution token, open the returned preview link:
+
+```text
+http://127.0.0.1:18731/trace/live?run=<DRAFT_RUN_ID>
+```
+
+In the 3-zone `/trace/live` workbench, you can verify:
+- **`① WORKFLOW DAG`:** Toggle **LR (Forward)** / **BT (Backward)** views, check bottleneck badges (`★`), and confirm the `⏸` human gate sits ahead of side effects.
+- **`② HIERARCHY`:** Inspect isolated Git worktree branches (`main` vs `feat-*`) and conserved token/call budgets.
+- **`③ INSPECTOR`:** Read the exact container prompts and `spec/verify_*.py` exit gates inline.
+
+### Step 3 · Run, Approve the `⏸` Gate & Export Outputs (`Run` → `Artifact`)
+
+Back in your CLI chat:
+
+```text
+Run `release-guard` on `./repo_manifest.json` and export the verified outputs to `./dist`.
+```
+
+1. **Read-Only Audit:** Stage 1 executes inside an isolated Pod worktree and seals `audit_report` only after `verify_audit.py` exits `0`.
+2. **Human Gate Pause (`⏸`):** Stage 2 automatically pauses (`waiting_gate`) and surfaces the audit summary in chat.
+3. **Approve & Export:** Reply **`Approve`** → `ag_approve_gate` unlocks Stage 2 → once `verify_bundle.py` passes, `ag_export_outputs` writes the SHA256-verified deliverables directly into `./dist/`.
+
+### Step 4 · Invoke Anytime Later Across Sessions & Projects
+
+Because `release-guard` is registered in `~/.agentgenome/packages/release-guard`, you never need to re-describe the prompt or locate file paths again:
+
+- **In any future AI CLI session:**
+  ```text
+  /agentgenome
+  # ag_connect automatically discovers `release-guard` in your installed packages:
+  > Run `release-guard` on `./service-b/repo_manifest.json`
+  ```
+- **From your terminal or CI pipeline:**
+  ```bash
+  # Discover all installed SOP packages & their declared inputs/outputs
+  agentgenome packages
+
+  # Preview `release-guard` by package name at 0 tokens
+  agentgenome draft release-guard
+
+  # Bind concrete input files & start execution
+  agentgenome apply <RUN_ID> --input repo_manifest=./repo_manifest.json
+
+  # Export verified Run outputs to a local directory
+  agentgenome export <RUN_ID> --out ./dist
+  ```
 
 ---
 
-## 3. Direct CLI Commands (Optional)
-
-Every action performed by `/agentgenome` is also available directly on the command line (automatically connecting to or starting `~/.agentgenome` when `--endpoint` is omitted):
+## 3. CLI Reference (`Package` · `Run` · `Artifact`)
 
 ```bash
-# Check or start the background daemon (~/.agentgenome)
+# Daemon lifecycle (auto-started by all commands below when omitted)
 agentgenome up
-
-# Preview the built-in create-sop workflow at 0 tokens & print /trace/live URL
-agentgenome draft
-
-# Preview or statically validate a custom SOP directory (0 tokens, 6 gates)
-agentgenome compile ./my-sop
-agentgenome draft ./my-sop
-
-# Run a draft with concrete input files
-agentgenome apply <RUN_ID> \
-  --input raw_requirement=examples/create-sop/tests/sample-requirement/raw_requirement.md \
-  --input existing_materials=examples/create-sop/tests/sample-requirement/existing_materials.json
-
-# Stop the background daemon when no longer needed
 agentgenome stop
+
+# Package registry (~/.agentgenome/packages/<name>)
+agentgenome packages
+agentgenome compile [<PKG_NAME_OR_DIR>]
+agentgenome package-install [<DIR_OR_TAR> | --from-run <CREATE_RUN_ID>]
+
+# Run & Artifact lifecycle
+agentgenome draft [<PKG_NAME_OR_DIR>]
+agentgenome apply <RUN_ID> --input <KEY>=<FILE>
+agentgenome export <RUN_ID> --out <DIR>
 ```
 
 ---
 
 ## 4. Build from Source (Optional)
 
-If you prefer building from source (requires stable Rust `edition = "2024"` and `git`):
+Requires stable Rust (`edition = "2024"`) and `git`:
 
 ```bash
 git clone https://github.com/GinkoAstra/AgentGenome.git
@@ -81,5 +135,5 @@ cargo build --release --locked --manifest-path rust/Cargo.toml
 ## Next Steps
 
 - Learn the execution model in **[Core Concepts](concepts.md)**.
-- Author custom SOP packages using **[Package Specification & `create-sop`](package-spec.md)**.
+- Author portable SOP packages in **[Package Specification & `create-sop`](package-spec.md)**.
 - Explore the **[Live Web Trace Guide](trace.md)** and **[Architecture](architecture.md)**.

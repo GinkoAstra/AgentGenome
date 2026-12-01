@@ -1,16 +1,21 @@
 //! Thin CLI shell: `/agentgenome` installer, auto-start daemon, MCP stdio bridge,
 //! package compiler, draft preview, apply, and `Teacher` launcher.
 
+pub mod agent_mcp;
 pub mod bootstrap;
 pub mod daemon;
 pub mod install;
 pub mod mcp;
+pub mod packages;
 
 use crate::core::client::CoreClient;
-use crate::core::protocol::compiler::compile_package;
 use crate::core::protocol::entities::DesiredRunState;
 use crate::teacher::TeacherDaemon;
 use bootstrap::{BootstrapConfig, launch_system};
+use packages::{
+    RuntimeProfile, compile_with_profile, export_run_outputs, install_package_from_path,
+    install_package_from_run, list_packages, resolve_package_ref,
+};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -34,11 +39,16 @@ pub fn run(argv: &[String]) -> i32 {
         "up" | "start" => run_up(&argv[1..]),
         "stop" => run_stop(&argv[1..]),
         "mcp" => run_mcp(&argv[1..]),
+        "agent-mcp" => run_agent_mcp(),
+        "agent-tool" => run_agent_tool(&argv[1..]),
         "serve" => run_serve(&argv[1..]),
         "health" => run_health(&argv[1..]),
+        "packages" => run_packages(&argv[1..]),
+        "package-install" => run_package_install(&argv[1..]),
         "compile" => run_compile(&argv[1..]),
         "draft" => run_draft(&argv[1..]),
         "apply" => run_apply(&argv[1..]),
+        "export" => run_export(&argv[1..]),
         "teacher-prepare" => run_teacher_prepare(&argv[1..]),
         other => {
             eprintln!("agentgenome: unknown command `{other}` (try `agentgenome --help`)");
@@ -58,9 +68,12 @@ fn print_usage() {
            agentgenome mcp [--data-dir DIR]\n  \
            agentgenome serve [--data-dir DIR] [--bind ADDR] [--token TOKEN]\n  \
            agentgenome health [--endpoint URL]\n  \
-           agentgenome compile <PKG_DIR> [--backend B] [--model M]\n  \
-           agentgenome draft <PKG_DIR> [--endpoint URL] [--token TOKEN] [--backend B] [--model M]\n  \
+           agentgenome packages [--data-dir DIR]\n  \
+           agentgenome package-install [<DIR_OR_TAR> | --from-run RUN_ID] [--output-key KEY] [--data-dir DIR]\n  \
+           agentgenome compile [<PKG_NAME_OR_DIR>] [--backend B] [--model M] [--data-dir DIR]\n  \
+           agentgenome draft [<PKG_NAME_OR_DIR>] [--endpoint URL] [--token TOKEN] [--backend B] [--model M]\n  \
            agentgenome apply <RUN_ID> [--endpoint URL] [--token TOKEN] [--input KEY=FILE ...]\n  \
+           agentgenome export <RUN_ID> --out <DIR> [--endpoint URL] [--token TOKEN]\n  \
            agentgenome teacher-prepare --endpoint URL --token TOKEN [--workspace DIR]"
     );
 }
@@ -94,14 +107,107 @@ fn build_runtime() -> Option<tokio::runtime::Runtime> {
         .ok()
 }
 
-fn run_compile(args: &[String]) -> i32 {
-    let Some(dir) = positional_first(args) else {
-        eprintln!("usage: agentgenome compile <PKG_DIR> [--backend B] [--model M]");
+fn run_packages(args: &[String]) -> i32 {
+    let explicit_data_dir = flag_value(args, "--data-dir").map(Path::new);
+    let Ok(home) = daemon::resolve_home(explicit_data_dir) else {
+        return 1;
+    };
+    let profile = RuntimeProfile::load(&home);
+    match list_packages(&home, &profile) {
+        Ok(items) => {
+            for p in items {
+                println!(
+                    "{}\tv{}\tinputs={:?}\toutputs={:?}\t{}",
+                    p.name, p.version, p.declared_inputs, p.declared_outputs, p.pkg_dir
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("list packages failed: {e}");
+            1
+        }
+    }
+}
+
+fn run_package_install(args: &[String]) -> i32 {
+    let explicit_data_dir = flag_value(args, "--data-dir").map(PathBuf::from);
+    let explicit_ep = flag_value(args, "--endpoint");
+    let explicit_tok = flag_value(args, "--token");
+    let from_run = flag_value(args, "--from-run");
+    let out_key = flag_value(args, "--output-key");
+    let Ok(home) = daemon::resolve_home(explicit_data_dir.as_deref()) else {
+        return 1;
+    };
+    let profile = RuntimeProfile::load(&home);
+
+    if let Some(src) = positional_first(args) {
+        return match install_package_from_path(&home, Path::new(src), &profile) {
+            Ok(p) => {
+                println!(
+                    "installed package `{}` v{} -> {}",
+                    p.name, p.version, p.pkg_dir
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("package-install failed: {e}");
+                1
+            }
+        };
+    }
+
+    let Some(run_id) = from_run else {
+        eprintln!(
+            "usage: agentgenome package-install [<DIR_OR_TAR> | --from-run RUN_ID] [--output-key KEY]"
+        );
         return 2;
     };
+    let Some(rt) = build_runtime() else {
+        return 1;
+    };
+    rt.block_on(async move {
+        let client =
+            match resolve_cli_client(explicit_ep, explicit_tok, explicit_data_dir.as_deref()).await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("connect failed: {e}");
+                    return 1;
+                }
+            };
+        match install_package_from_run(&home, &client, run_id, out_key, &profile).await {
+            Ok(p) => {
+                println!(
+                    "installed package `{}` v{} -> {}",
+                    p.name, p.version, p.pkg_dir
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("package-install failed: {e}");
+                1
+            }
+        }
+    })
+}
+
+fn run_compile(args: &[String]) -> i32 {
+    let explicit_data_dir = flag_value(args, "--data-dir").map(Path::new);
+    let Ok(home) = daemon::resolve_home(explicit_data_dir) else {
+        return 1;
+    };
+    let pkg_path = match resolve_package_ref(&home, positional_first(args)) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("resolve package failed: {e}");
+            return 1;
+        }
+    };
+    let profile = RuntimeProfile::load(&home);
     let backend = flag_value(args, "--backend");
     let model = flag_value(args, "--model");
-    match compile_package(Path::new(dir), backend, model) {
+    match compile_with_profile(&pkg_path, backend, model, &profile) {
         Ok(pkg) => {
             println!(
                 "compiled `{}` v{} (backend={}, model={}, nodes={}, mounts={})",
@@ -212,6 +318,61 @@ fn run_mcp(args: &[String]) -> i32 {
     })
 }
 
+fn run_agent_mcp() -> i32 {
+    let Some(rt) = build_runtime() else {
+        return 1;
+    };
+    rt.block_on(async move {
+        match agent_mcp::run_agent_mcp_stdio().await {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("agent-mcp error: {e}");
+                1
+            }
+        }
+    })
+}
+
+fn run_agent_tool(args: &[String]) -> i32 {
+    let Some(tool_name) = args.first().map(String::as_str) else {
+        eprintln!("usage: agentgenome agent-tool <TOOL_NAME> [JSON_ARGS]");
+        return 2;
+    };
+    let parsed_args: serde_json::Value = match args.get(1) {
+        Some(raw) => match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("invalid JSON_ARGS: {e}");
+                return 2;
+            }
+        },
+        None => serde_json::json!({}),
+    };
+    let env = match agent_mcp::AgentPodEnv::from_process_env() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("agent-tool env error: {e}");
+            return 1;
+        }
+    };
+    let Some(rt) = build_runtime() else {
+        return 1;
+    };
+    let mat = crate::core::controller::LocalWorktreeMaterializer;
+    rt.block_on(async move {
+        match agent_mcp::execute_container_tool(&env, &mat, tool_name, &parsed_args).await {
+            Ok(out) => {
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+                0
+            }
+            Err(e) => {
+                eprintln!("agent-tool failed: {e}");
+                1
+            }
+        }
+    })
+}
+
 async fn resolve_cli_client(
     explicit_ep: Option<&str>,
     explicit_tok: Option<&str>,
@@ -233,22 +394,18 @@ fn run_draft(args: &[String]) -> i32 {
     let explicit_data_dir = flag_value(args, "--data-dir").map(PathBuf::from);
     let backend = flag_value(args, "--backend");
     let model = flag_value(args, "--model");
-    let pkg_path = match positional_first(args) {
-        Some(dir) => PathBuf::from(dir),
-        None => {
-            let Ok(home) = daemon::resolve_home(explicit_data_dir.as_deref()) else {
-                return 1;
-            };
-            match install::materialize_builtin_packages(&home) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("materialize built-in package failed: {e}");
-                    return 1;
-                }
-            }
+    let Ok(home) = daemon::resolve_home(explicit_data_dir.as_deref()) else {
+        return 1;
+    };
+    let profile = RuntimeProfile::load(&home);
+    let pkg_path = match resolve_package_ref(&home, positional_first(args)) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("resolve package failed: {e}");
+            return 1;
         }
     };
-    let pkg = match compile_package(&pkg_path, backend, model) {
+    let pkg = match compile_with_profile(&pkg_path, backend, model, &profile) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("compile failed: {e}");
@@ -395,6 +552,50 @@ fn run_apply(args: &[String]) -> i32 {
             }
             Err(e) => {
                 eprintln!("apply failed: {e}");
+                1
+            }
+        }
+    })
+}
+
+fn run_export(args: &[String]) -> i32 {
+    let Some(run_id) = positional_first(args) else {
+        eprintln!(
+            "usage: agentgenome export <RUN_ID> --out <DIR> [--endpoint URL] [--token TOKEN]"
+        );
+        return 2;
+    };
+    let Some(out_dir) = flag_value(args, "--out") else {
+        eprintln!(
+            "usage: agentgenome export <RUN_ID> --out <DIR> [--endpoint URL] [--token TOKEN]"
+        );
+        return 2;
+    };
+    let explicit_ep = flag_value(args, "--endpoint");
+    let explicit_tok = flag_value(args, "--token");
+    let explicit_data_dir = flag_value(args, "--data-dir").map(PathBuf::from);
+    let Some(rt) = build_runtime() else {
+        return 1;
+    };
+    rt.block_on(async move {
+        let client =
+            match resolve_cli_client(explicit_ep, explicit_tok, explicit_data_dir.as_deref()).await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("connect failed: {e}");
+                    return 1;
+                }
+            };
+        match export_run_outputs(&client, run_id, Path::new(out_dir)).await {
+            Ok(exported) => {
+                for (k, item) in exported {
+                    println!("exported {k} -> {} ({} bytes)", item.path, item.size);
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("export failed: {e}");
                 1
             }
         }

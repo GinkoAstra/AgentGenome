@@ -3,13 +3,71 @@
 
 use crate::core::protocol::entities::MergeConflict;
 use crate::core::protocol::model::new_id;
-use crate::core::protocol::ports::{MergeOutcome, NamespaceManager};
+use crate::core::protocol::ports::{MergeOutcome, NamespaceManager, WorkspaceMaterializer};
 use crate::core::protocol::primitives::DiffView;
 use crate::core::protocol::{Error, ErrorCode, Result};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+
+/// Default local Git-worktree implementation of `WorkspaceMaterializer`.
+/// Confines all reads strictly inside `workspace_root` (rejecting `..`, absolute paths, and symlink escapes).
+pub struct LocalWorktreeMaterializer;
+
+impl WorkspaceMaterializer for LocalWorktreeMaterializer {
+    fn read_output(&self, workspace_root: &Path, logical_path: &str) -> Result<(Vec<u8>, String)> {
+        let trimmed = logical_path.trim();
+        if trimmed.is_empty() {
+            return Err(Error::invalid("logical output path cannot be empty"));
+        }
+        let rel = Path::new(trimmed);
+        if rel.is_absolute() {
+            return Err(Error::invalid(format!(
+                "output path `{trimmed}` must be relative to the container worktree"
+            )));
+        }
+        for comp in rel.components() {
+            if matches!(
+                comp,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            ) {
+                return Err(Error::invalid(format!(
+                    "path traversal disallowed in output path `{trimmed}`"
+                )));
+            }
+        }
+        let canon_root = fs::canonicalize(workspace_root)?;
+        let candidate = canon_root.join(rel);
+        let canon_file = fs::canonicalize(&candidate).map_err(|e| {
+            Error::not_found(format!(
+                "output file `{trimmed}` not found in worktree: {e}"
+            ))
+        })?;
+        if !canon_file.starts_with(&canon_root) {
+            return Err(Error::unauthorized(format!(
+                "output path `{trimmed}` escapes container worktree boundary"
+            )));
+        }
+        let bytes = fs::read(&canon_file)?;
+        let media_type = infer_media_type(trimmed).to_owned();
+        Ok((bytes, media_type))
+    }
+}
+
+fn infer_media_type(path: &str) -> &'static str {
+    if path.ends_with(".json") {
+        "application/json"
+    } else if path.ends_with(".md") {
+        "text/markdown"
+    } else if path.ends_with(".html") {
+        "text/html"
+    } else if path.ends_with(".yaml") || path.ends_with(".yml") || path.ends_with(".txt") {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    }
+}
 
 pub struct GitNamespaceManager {
     pods_root: PathBuf,
@@ -66,6 +124,24 @@ fn run_git_env(
     Ok((
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    ))
+}
+
+fn run_git_raw(cwd: &Path, args: &[&str]) -> Result<(bool, String, String)> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "AgentGenome")
+        .env("GIT_AUTHOR_EMAIL", "pod@agentgenome.local")
+        .env("GIT_COMMITTER_NAME", "AgentGenome")
+        .env("GIT_COMMITTER_EMAIL", "pod@agentgenome.local");
+    let out = cmd.output()?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string(),
         String::from_utf8_lossy(&out.stderr).trim().to_string(),
     ))
 }
@@ -144,12 +220,12 @@ impl NamespaceManager for GitNamespaceManager {
     ) -> Result<(PathBuf, String)> {
         let main_wt = Self::main_dir(pod_dir);
         if branch == "main" {
-            let head = commit_if_dirty(&main_wt, "pod: sync main")?;
+            let head = git_ok(&main_wt, &["rev-parse", "HEAD"])?;
             return Ok((main_wt, head));
         }
         let target_wt = Self::worktree_dir(pod_dir, branch);
         if target_wt.exists() {
-            let head = commit_if_dirty(&target_wt, &format!("pod: sync {branch}"))?;
+            let head = git_ok(&target_wt, &["rev-parse", "HEAD"])?;
             return Ok((target_wt, head));
         }
         let start = if base_rev.is_empty() || base_rev == "HEAD" {
@@ -221,13 +297,17 @@ impl NamespaceManager for GitNamespaceManager {
         expected_target_rev: &str,
         message: &str,
     ) -> Result<MergeOutcome> {
+        let dst_wt = Self::worktree_dir(pod_dir, target_branch);
+        let pre_sync_dst = git_ok(&dst_wt, &["rev-parse", "HEAD"])?;
         let src_wt = Self::worktree_dir(pod_dir, source_branch);
-        if src_wt.exists() {
+        if src_wt.exists() && source_branch != target_branch {
             commit_if_dirty(&src_wt, &format!("pod: pre-merge {source_branch}"))?;
         }
-        let dst_wt = Self::worktree_dir(pod_dir, target_branch);
         let current_dst = commit_if_dirty(&dst_wt, &format!("pod: sync {target_branch}"))?;
-        if !expected_target_rev.is_empty() && expected_target_rev != current_dst {
+        if !expected_target_rev.is_empty()
+            && expected_target_rev != pre_sync_dst
+            && expected_target_rev != current_dst
+        {
             return Err(Error::new(
                 ErrorCode::RevisionConflict,
                 format!(
@@ -279,10 +359,18 @@ impl NamespaceManager for GitNamespaceManager {
             return Ok(Vec::new());
         }
         let mut paths = std::collections::BTreeSet::new();
-        let (_, porcelain, _) = run_git(&wt, &["status", "--porcelain", "-uall"])?;
+        let (_, porcelain, _) = run_git_raw(&wt, &["status", "--porcelain", "-uall"])?;
         for line in porcelain.lines() {
-            if line.len() > 3 {
-                paths.insert(line[3..].trim().trim_matches('"').to_owned());
+            let entry: String = line.chars().skip(3).collect();
+            let cleaned = entry.trim().trim_matches('"');
+            if cleaned.is_empty() {
+                continue;
+            }
+            if let Some((old_p, new_p)) = cleaned.split_once(" -> ") {
+                paths.insert(old_p.trim().trim_matches('"').to_owned());
+                paths.insert(new_p.trim().trim_matches('"').to_owned());
+            } else {
+                paths.insert(cleaned.to_owned());
             }
         }
         if !base_rev.is_empty() {

@@ -1,15 +1,17 @@
 //! Standard JSON-RPC 2.0 MCP `stdio` server (`agentgenome mcp`):
 //! Activated by `/agentgenome` inside Qoder, Claude Code, Codex, or Pi.
-//! Connects to the running local service first, or automatically starts `~/.agentgenome` in the background.
+//! Exposes orthogonal `Package`, `Run`, and `Artifact` operations bound to `RuntimeProfile`.
 
 use super::daemon::{ensure_daemon, resolve_home};
-use super::install::materialize_builtin_packages;
-use crate::core::protocol::compiler::compile_package;
+use super::packages::{
+    RuntimeProfile, compile_with_profile, export_run_outputs, install_package_from_path,
+    install_package_from_run, list_packages, resolve_package_ref,
+};
 use crate::core::protocol::entities::DesiredRunState;
 use crate::core::protocol::{Error, Result};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -42,7 +44,6 @@ pub async fn run_mcp_stdio(explicit_data_dir: Option<&Path>) -> Result<()> {
 
 pub async fn handle_rpc_message(msg: &Value, explicit_data_dir: Option<&Path>) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str)?;
-    // Notifications carry no `id` and expect no response.
     let id = msg.get("id")?.clone();
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
@@ -54,7 +55,7 @@ pub async fn handle_rpc_message(msg: &Value, explicit_data_dir: Option<&Path>) -
                 "name": SERVER_NAME,
                 "version": SERVER_VERSION
             },
-            "instructions": "AgentGenome MCP server. Call `ag_connect` first when `/agentgenome` is invoked: it connects to the local server (or starts it automatically) and returns the Live Web Trace URL and built-in `create-sop` package path."
+            "instructions": "AgentGenome MCP server (`Package` · `Run` · `Artifact`). Call `ag_connect` first when `/agentgenome` is invoked to connect/auto-start the local daemon and discover installed SOP packages and active Runs."
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
@@ -99,7 +100,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "ag_connect",
-            "description": "Connect to the local AgentGenome server (automatically starting the background daemon in ~/.agentgenome if not running). Returns endpoint, /trace/live URL, built-in create-sop path, and recent Runs.",
+            "description": "Connect to the local AgentGenome server (auto-starting ~/.agentgenome if not running). Returns endpoint, /trace/live URL, host runtime profile, installed SOP packages, and recent Runs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -108,24 +109,37 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ag_compile_package",
-            "description": "Statically validate an agentgenome.io/v1 SOP package directory across all 6 zero-token compiler gates.",
+            "description": "Statically validate an SOP package (by installed name in ~/.agentgenome/packages/<name> or local directory path) across all 6 zero-token compiler gates.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "pkg_dir": { "type": "string", "description": "Path to the SOP package directory containing genome.yaml" },
+                    "package": { "type": "string", "description": "Installed package name (e.g. `release-guard`) or path to SOP directory" },
+                    "pkg_dir": { "type": "string", "description": "Alias of `package` for directory path" },
                     "backend": { "type": "string", "description": "Optional backend override (qoder, claude, codex, pi)" },
                     "model": { "type": "string", "description": "Optional model override" }
-                },
-                "required": ["pkg_dir"]
+                }
+            }
+        },
+        {
+            "name": "ag_install_package",
+            "description": "Validate and register an SOP package into ~/.agentgenome/packages/<name> so it can be invoked by name across future sessions. Accepts either `source_path` (directory or .tar.gz) or `from_run_id` (e.g. a completed `create-sop` Run).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source_path": { "type": "string", "description": "Local SOP directory or .tar.gz archive path" },
+                    "from_run_id": { "type": "string", "description": "Completed Run ID producing a package archive output" },
+                    "output_key": { "type": "string", "description": "Run output key containing the .tar.gz archive (default: `package_archive`)" }
+                }
             }
         },
         {
             "name": "ag_draft_package",
-            "description": "Compile a package directory and register it as a zero-token `not_applied` Draft Run so the user can preview the full SVG workflow graph in /trace/live before execution.",
+            "description": "Instantiate a Package (by installed name or local directory path; defaults to `create-sop`) as a zero-token `not_applied` Draft Run and return its /trace/live SVG preview URL.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "pkg_dir": { "type": "string", "description": "Path to the SOP package directory (or omit to draft built-in create-sop)" },
+                    "package": { "type": "string", "description": "Installed package name or local SOP directory (defaults to `create-sop`)" },
+                    "pkg_dir": { "type": "string", "description": "Alias of `package`" },
                     "backend": { "type": "string" },
                     "model": { "type": "string" }
                 }
@@ -133,14 +147,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ag_apply_run",
-            "description": "Upload concrete input files and transition a Draft Run to `running` via optimistic CAS.",
+            "description": "Bind concrete input files as SHA256 artifacts and transition a Draft Run to `running` via optimistic CAS.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "run_id": { "type": "string" },
                     "inputs": {
                         "type": "object",
-                        "description": "Map of declared input key -> local file path to freeze as SHA256 artifact",
+                        "description": "Map of declared input key -> local file path",
                         "additionalProperties": { "type": "string" }
                     }
                 },
@@ -149,7 +163,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ag_get_run_trace",
-            "description": "Read live progress, stage status, paused human startGate prompts, and verified outputs for a Run.",
+            "description": "Read live progress, stage status, paused human startGate prompts, and verified output references for a Run.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -160,7 +174,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ag_approve_gate",
-            "description": "Approve a paused human `startGate` on a stage Node ONLY after the user explicitly confirms in chat.",
+            "description": "Approve a paused human `startGate` on a stage Node ONLY after explicit user confirmation.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -169,8 +183,28 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["run_id", "node_id"]
             }
+        },
+        {
+            "name": "ag_export_outputs",
+            "description": "Download and materialize verified `Run.status.outputs` artifacts from the server into `out_dir`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "out_dir": { "type": "string", "description": "Target directory where verified output files will be written" }
+                },
+                "required": ["run_id", "out_dir"]
+            }
         }
     ])
+}
+
+fn package_arg(args: &Value) -> Option<&str> {
+    args.get("package")
+        .and_then(Value::as_str)
+        .or_else(|| args.get("pkg_dir").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 async fn dispatch_tool(
@@ -179,25 +213,38 @@ async fn dispatch_tool(
     explicit_data_dir: Option<&Path>,
 ) -> Result<Value> {
     let home = resolve_home(explicit_data_dir)?;
-    let create_sop_dir = materialize_builtin_packages(&home)?;
+    let profile = RuntimeProfile::load(&home);
 
     if name == "ag_compile_package" {
-        let dir = args
-            .get("pkg_dir")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::invalid("missing `pkg_dir`"))?;
+        let pkg_ref = package_arg(args).ok_or_else(|| Error::invalid("missing `package`"))?;
+        let pkg_path = resolve_package_ref(&home, Some(pkg_ref))?;
         let backend = args.get("backend").and_then(Value::as_str);
         let model = args.get("model").and_then(Value::as_str);
-        let pkg = compile_package(Path::new(dir), backend, model)?;
+        let pkg = compile_with_profile(&pkg_path, backend, model, &profile)?;
         return Ok(json!({
             "ok": true,
             "name": pkg.name,
             "version": pkg.version,
             "backend": pkg.backend,
             "model": pkg.model,
+            "has_pinned_runtime": pkg.has_pinned_runtime,
             "declared_inputs": pkg.declared_inputs,
             "nodes": pkg.graph.nodes.len(),
             "mounts": pkg.blobs.len()
+        }));
+    }
+
+    if name == "ag_install_package"
+        && let Some(src) = args
+            .get("source_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let installed = install_package_from_path(&home, Path::new(src), &profile)?;
+        return Ok(json!({
+            "ok": true,
+            "package": installed
         }));
     }
 
@@ -206,6 +253,7 @@ async fn dispatch_tool(
 
     match name {
         "ag_connect" => {
+            let packages = list_packages(&home, &profile)?;
             let runs = daemon.client.list_runs().await.unwrap_or_default();
             let recent: Vec<Value> = runs
                 .iter()
@@ -227,20 +275,32 @@ async fn dispatch_tool(
                 "trace_live_url": format!("{ep}/trace/live"),
                 "auto_started": daemon.auto_started,
                 "daemon_pid": daemon.record.pid,
-                "builtin_create_sop_dir": create_sop_dir.display().to_string(),
+                "runtime": profile,
+                "packages": packages,
                 "recent_runs": recent
             }))
         }
-        "ag_draft_package" => {
-            let pkg_path = args
-                .get("pkg_dir")
+        "ag_install_package" => {
+            let from_run = args
+                .get("from_run_id")
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-                .unwrap_or(create_sop_dir);
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::invalid("provide either `source_path` or `from_run_id`"))?;
+            let out_key = args.get("output_key").and_then(Value::as_str);
+            let installed =
+                install_package_from_run(&home, &daemon.client, from_run, out_key, &profile)
+                    .await?;
+            Ok(json!({
+                "ok": true,
+                "package": installed
+            }))
+        }
+        "ag_draft_package" => {
+            let pkg_path = resolve_package_ref(&home, package_arg(args))?;
             let backend = args.get("backend").and_then(Value::as_str);
             let model = args.get("model").and_then(Value::as_str);
-            let pkg = compile_package(&pkg_path, backend, model)?;
+            let pkg = compile_with_profile(&pkg_path, backend, model, &profile)?;
             for (_, bytes) in &pkg.blobs {
                 daemon
                     .client
@@ -263,8 +323,11 @@ async fn dispatch_tool(
                 .await?;
             Ok(json!({
                 "ok": true,
+                "package": pkg.name,
                 "run_id": run.meta.id,
                 "status": "not_applied",
+                "backend": pkg.backend,
+                "model": pkg.model,
                 "declared_inputs": pkg.declared_inputs,
                 "view_url": format!("{ep}/trace/live?run={}", run.meta.id)
             }))
@@ -357,6 +420,22 @@ async fn dispatch_tool(
                 "revision": node.meta.revision,
                 "gate_approved": node.status.gate_approved,
                 "view_url": format!("{ep}/trace/live?run={run_id}")
+            }))
+        }
+        "ag_export_outputs" => {
+            let run_id = args
+                .get("run_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::invalid("missing `run_id`"))?;
+            let out_dir = args
+                .get("out_dir")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::invalid("missing `out_dir`"))?;
+            let exported = export_run_outputs(&daemon.client, run_id, Path::new(out_dir)).await?;
+            Ok(json!({
+                "ok": true,
+                "run_id": run_id,
+                "outputs": exported
             }))
         }
         other => Err(Error::invalid(format!("unknown tool `{other}`"))),

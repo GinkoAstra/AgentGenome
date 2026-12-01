@@ -1,6 +1,6 @@
 //! Single shared CRI (`AgentRuntime`) implementation over `VendorDriver` + `AgentEvent` fold.
 
-use crate::adapter::ir::{AgentEvent, VendorDriver};
+use crate::adapter::ir::{AgentEvent, ToolMcpMount, VendorDriver};
 use crate::core::protocol::cri::{
     AgentRuntime, CheckpointMeta, ContainerHandle, ContainerObservation, ContainerStartSpec,
     DeliveryReceipt, LogPage, RedactedLogEntry, RuntimeCapabilities, StopReceipt, TurnInput,
@@ -68,12 +68,91 @@ impl<D: VendorDriver> SharedAgentRuntime<D> {
         raw.lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
-            .filter_map(|l| {
-                serde_json::from_str::<AgentEvent>(l)
-                    .ok()
-                    .or_else(|| self.driver.parse_event_line(l))
+            .flat_map(|l| {
+                if let Ok(ev) = serde_json::from_str::<AgentEvent>(l) {
+                    vec![ev]
+                } else {
+                    self.driver.parse_event_lines(l)
+                }
             })
             .collect()
+    }
+
+    fn prepare_tool_mount(&self, spec: &ContainerStartSpec) -> Result<Option<ToolMcpMount>> {
+        let (Some(ep), Some(tok)) = (spec.tool_endpoint.as_deref(), spec.tool_token.as_deref())
+        else {
+            return Ok(None);
+        };
+        if spec.granted_tools.is_empty() {
+            return Ok(None);
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return Ok(None);
+        };
+        let server_name = "agentgenome_pod".to_owned();
+        let args = vec!["agent-mcp".to_owned()];
+        let env = BTreeMap::from([
+            ("AGENTGENOME_ENDPOINT".into(), ep.to_owned()),
+            ("AGENTGENOME_TOKEN".into(), tok.to_owned()),
+            ("AGENTGENOME_RUN_ID".into(), spec.run_id.as_str().to_owned()),
+            (
+                "AGENTGENOME_NODE_ID".into(),
+                spec.node_id.as_str().to_owned(),
+            ),
+            (
+                "AGENTGENOME_WORKER_ID".into(),
+                spec.worker_id.as_str().to_owned(),
+            ),
+            (
+                "AGENTGENOME_AGENT_ID".into(),
+                spec.agent_id.as_str().to_owned(),
+            ),
+            (
+                "AGENTGENOME_WORKTREE".into(),
+                spec.worktree_path.as_str().to_owned(),
+            ),
+            (
+                "AGENTGENOME_MOUNT_BRANCH".into(),
+                spec.bootstrap.mount_branch.as_str().to_owned(),
+            ),
+            (
+                "AGENTGENOME_GRANTED_TOOLS".into(),
+                spec.granted_tools.join(","),
+            ),
+        ]);
+        let mcp_config_file = self
+            .state_root
+            .join(format!("{}.mcp.json", Self::slug(&spec.agent_id)));
+        let cfg_json = serde_json::json!({
+            "mcpServers": {
+                &server_name: {
+                    "type": "stdio",
+                    "command": exe.display().to_string(),
+                    "args": &args,
+                    "env": &env,
+                }
+            }
+        });
+        let body = serde_json::to_string_pretty(&cfg_json)
+            .map_err(|e| Error::internal(format!("serialize pod mcp config: {e}")))?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&mcp_config_file)?;
+        f.write_all(body.as_bytes())?;
+        f.write_all(b"\n")?;
+
+        Ok(Some(ToolMcpMount {
+            server_name,
+            executable: exe,
+            args,
+            env,
+            mcp_config_file,
+        }))
     }
 }
 
@@ -276,9 +355,13 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
         {
             return Err(Error::new(ErrorCode::Busy, "container turn still active"));
         }
-        let launch = self
-            .driver
-            .build_launch(&slot.spec, input, slot.session_ref.as_deref())?;
+        let tool_mount = self.prepare_tool_mount(&slot.spec)?;
+        let launch = self.driver.build_launch(
+            &slot.spec,
+            input,
+            slot.session_ref.as_deref(),
+            tool_mount.as_ref(),
+        )?;
         let log_file = OpenOptions::new()
             .create(true)
             .append(true)

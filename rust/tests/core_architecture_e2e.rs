@@ -30,7 +30,7 @@ use agentgenome::database::{FsArtifactStore, SqlitePool, SqliteRepository};
 use agentgenome::{Error, ErrorCode, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -41,6 +41,7 @@ struct MockRuntimeState {
     delivered: BTreeMap<String, u64>,
     stopped: BTreeSet<String>,
     busy_agents: BTreeSet<String>,
+    active_agents: BTreeSet<String>,
 }
 
 /// Deterministic in-memory CRI (`AgentRuntime`) so Kubelet + Scheduler tests run in milliseconds.
@@ -96,6 +97,8 @@ impl AgentRuntime for MockRuntime {
         let st = self.inner.lock().unwrap();
         let phase = if st.stopped.contains(&handle.agent_id) {
             AgentPhase::Stopped
+        } else if st.active_agents.contains(&handle.agent_id) {
+            AgentPhase::Active
         } else if st.delivered.contains_key(&handle.agent_id) {
             AgentPhase::Idle
         } else {
@@ -249,6 +252,7 @@ fn single_agent_worker(local_id: &str, deps: &[&str], quota: Quota) -> WorkerTem
             io_outputs: Vec::new(),
         }],
         routing: PodRoutingPolicy::default(),
+        max_unsealed_idle_nudges: None,
     }
 }
 
@@ -518,6 +522,7 @@ fn pod_namespace_git_worktree_fork_diff_mention_and_merge_closed_loop() {
             allowed_mentions: BTreeMap::new(),
             mergers: BTreeSet::from(["checker".into()]),
         },
+        max_unsealed_idle_nudges: None,
     };
 
     let graph = GraphDefinition {
@@ -1408,4 +1413,1041 @@ async fn multi_host_install_and_mcp_auto_start_daemon_roundtrip() {
         let stopped = stop_daemon(Some(&ag_home)).await.unwrap();
         assert!(stopped);
     }
+}
+
+#[test]
+fn scheduler_negative_feedback_verifier_loop_and_stall_reclaim() {
+    let h = TestHarness::new();
+    let pub_actor = Actor::publisher("user");
+
+    // 1. Negative-feedback loop: `spec/verify_out.py` rejects round 1 -> `PodController` reverts `main`
+    //    & bumps `conflict_seq` -> `Scheduler` wakes merger with `MERGE_FEEDBACK` -> round 2 fix seals Pod!
+    let verifier_py = b"import pathlib, sys\np = pathlib.Path('out/result.txt')\nif not p.is_file() or p.read_text().strip() != 'pass':\n    print('expected out/result.txt == pass', file=sys.stderr)\n    sys.exit(1)\n";
+    let ver_art = h
+        .api
+        .put_artifact(&pub_actor, verifier_py, "text/x-python")
+        .unwrap();
+
+    let mut worker_tpl = single_agent_worker("verified_pod", &[], small_quota());
+    worker_tpl
+        .mounts
+        .insert(".genome/spec/verify_out.py".into(), ver_art);
+    worker_tpl.agents[0].mount_branch = "feat-work".into();
+
+    let graph = GraphDefinition {
+        name: "verifier-feedback-loop".into(),
+        alias: None,
+        description: String::new(),
+        quota: Quota::default(),
+        max_parallel_pods: 2,
+        output_bindings: BTreeMap::new(),
+        nodes: vec![NodeDefinition {
+            name: "stage".into(),
+            alias: None,
+            dependencies: Vec::new(),
+            inputs: BTreeMap::new(),
+            contract: StepContract {
+                required_outputs: BTreeSet::from(["result".into()]),
+                description: "must pass python verifier".into(),
+                verifier: Some("spec/verify_out.py".into()),
+            },
+            start_gate: None,
+            workers: vec![worker_tpl],
+            join_rule: JoinRule::All,
+        }],
+    };
+    let run = h
+        .api
+        .create_run(&pub_actor, graph, BTreeMap::new(), "req-feedback-1")
+        .unwrap();
+    let rid = &run.meta.id;
+    let wid = format!("{rid}:stage:verified_pod");
+    let aid = format!("{wid}:main");
+    h.settle(rid);
+
+    let wt = h.api.get_agent(&aid).unwrap().status.worktree_path.unwrap();
+    fs::create_dir_all(Path::new(&wt).join("out")).unwrap();
+    fs::write(Path::new(&wt).join("out/result.txt"), b"wrong\n").unwrap();
+
+    let actor = Actor::agent(rid, &wid, &aid);
+    let bad_art = h.api.put_artifact(&actor, b"wrong", "text/plain").unwrap();
+    let head_rev = h.api.get_worker(&wid).unwrap().status.main_head_rev;
+    h.tools
+        .execute(
+            &actor,
+            AgentToolCall::Merge {
+                source_branch: "feat-work".into(),
+                target_branch: Some("main".into()),
+                expected_main_rev: head_rev,
+                summary: "attempt 1 with wrong output".into(),
+                outputs: BTreeMap::from([("result".into(), bad_art)]),
+                seal_pod: true,
+            },
+        )
+        .unwrap();
+    h.settle(rid);
+
+    // Round 1 must NOT seal: `conflict_seq` incremented & `Scheduler` delivered `MERGE_FEEDBACK` mail!
+    let w_after_fail = h.api.get_worker(&wid).unwrap();
+    assert_eq!(w_after_fail.status.phase, WorkerPhase::Running);
+    assert_eq!(w_after_fail.status.conflict_seq, 1);
+    assert_eq!(w_after_fail.spec.ack_conflict_seq, 1);
+    let agent_after_fail = h.api.get_agent(&aid).unwrap();
+    assert!(
+        agent_after_fail.spec.inbox.iter().any(|m| {
+            m.summary.contains("VERIFIER_FAILED")
+                && m.summary.contains("expected out/result.txt == pass")
+        }),
+        "expected negative-feedback mail in merger inbox, got: {:?}",
+        agent_after_fail.spec.inbox
+    );
+
+    // Round 2: Agent fixes `out/result.txt` to `pass` and re-merges -> Pod & Run reach `Succeeded`!
+    fs::write(Path::new(&wt).join("out/result.txt"), b"pass\n").unwrap();
+    let good_art = h.api.put_artifact(&actor, b"pass", "text/plain").unwrap();
+    h.tools
+        .execute(
+            &actor,
+            AgentToolCall::Merge {
+                source_branch: "feat-work".into(),
+                target_branch: Some("main".into()),
+                expected_main_rev: w_after_fail.status.main_head_rev,
+                summary: "attempt 2 fixed verifier check".into(),
+                outputs: BTreeMap::from([("result".into(), good_art)]),
+                seal_pod: true,
+            },
+        )
+        .unwrap();
+    h.settle(rid);
+    assert_eq!(
+        h.api.get_run(rid).unwrap().status.phase,
+        RunPhase::Succeeded
+    );
+
+    // 2. Stall detection + downstream `depends_on` sibling convergence (no deadlock!)
+    //    & tracked `.genome/*` unstaged modification sandbox check:
+    let mut stall_tpl = single_agent_worker("lazy_pod", &[], small_quota());
+    stall_tpl.max_unsealed_idle_nudges = Some(1);
+    let downstream_tpl = single_agent_worker("downstream_pod", &["lazy_pod"], small_quota());
+    let stall_graph = GraphDefinition {
+        name: "stall-reclaim".into(),
+        alias: None,
+        description: String::new(),
+        quota: Quota::default(),
+        max_parallel_pods: 2,
+        output_bindings: BTreeMap::new(),
+        nodes: vec![NodeDefinition {
+            name: "only".into(),
+            alias: None,
+            dependencies: Vec::new(),
+            inputs: BTreeMap::new(),
+            contract: StepContract {
+                required_outputs: BTreeSet::from(["must_seal".into()]),
+                description: "agent never calls merge".into(),
+                verifier: None,
+            },
+            start_gate: None,
+            workers: vec![stall_tpl, downstream_tpl],
+            join_rule: JoinRule::All,
+        }],
+    };
+    let stall_run = h
+        .api
+        .create_run(&pub_actor, stall_graph, BTreeMap::new(), "req-stall-1")
+        .unwrap();
+    h.settle(&stall_run.meta.id);
+    let stalled_w = h
+        .api
+        .get_worker(&format!("{}:only:lazy_pod", stall_run.meta.id))
+        .unwrap();
+    let down_w = h
+        .api
+        .get_worker(&format!("{}:only:downstream_pod", stall_run.meta.id))
+        .unwrap();
+    assert_eq!(stalled_w.spec.idle_nudges_sent, 1);
+    assert_eq!(stalled_w.spec.desired, DesiredState::Stopped);
+    assert_eq!(stalled_w.status.phase, WorkerPhase::Stopped);
+    assert_eq!(down_w.spec.desired, DesiredState::Stopped);
+    assert_eq!(down_w.status.phase, WorkerPhase::Stopped);
+
+    // Verify unstaged modification to tracked `.genome/*` retains leading `.genome/` prefix in `changed_paths`!
+    let v_pod_dir = PathBuf::from(
+        h.api
+            .get_worker(&wid)
+            .unwrap()
+            .status
+            .namespace_dir
+            .unwrap(),
+    );
+    fs::write(
+        v_pod_dir.join("shared/.genome/spec/verify_out.py"),
+        b"# tampered\n",
+    )
+    .unwrap();
+    let changed = h
+        .api
+        .namespaces()
+        .changed_paths(&v_pod_dir, "main", "")
+        .unwrap();
+    assert_eq!(changed, vec![".genome/spec/verify_out.py".to_string()]);
+    let stalled_node = h
+        .api
+        .get_node(&format!("{}:only", stall_run.meta.id))
+        .unwrap();
+    assert_eq!(stalled_node.status.phase, NodePhase::Failed);
+    assert_eq!(
+        h.api.get_run(&stall_run.meta.id).unwrap().status.phase,
+        RunPhase::Failed
+    );
+}
+
+#[test]
+fn turn_boundary_safe_handoff_defers_active_and_discards_failed_intents() {
+    let h = TestHarness::new();
+    let pub_actor = Actor::publisher("user");
+
+    let pod_tpl = WorkerTemplate {
+        local_id: "pair".into(),
+        alias: None,
+        goal: "safe turn-boundary handoff".into(),
+        depends_on: Vec::new(),
+        quota: small_quota(),
+        permissions: PermissionSet {
+            allowed_tools: BTreeSet::from(["*".into()]),
+            allow_shell: false,
+            allow_expand: false,
+            allow_merge: true,
+        },
+        mounts: BTreeMap::new(),
+        agents: vec![
+            AgentTemplate {
+                name: "coder".into(),
+                alias: None,
+                role: "author".into(),
+                backend_ref: "mock".into(),
+                agent_ref: "agent:coder".into(),
+                model: None,
+                instructions: "author".into(),
+                mount_branch: "feat-coder".into(),
+                host_tools: Vec::new(),
+                granted_tools: vec!["*".into()],
+                write_paths: vec!["src/**".into()],
+                io_inputs: Vec::new(),
+                io_outputs: Vec::new(),
+            },
+            AgentTemplate {
+                name: "checker".into(),
+                alias: None,
+                role: "reviewer".into(),
+                backend_ref: "mock".into(),
+                agent_ref: "agent:checker".into(),
+                model: None,
+                instructions: "reviewer".into(),
+                mount_branch: "main".into(),
+                host_tools: Vec::new(),
+                granted_tools: vec!["*".into()],
+                write_paths: vec!["*".into()],
+                io_inputs: Vec::new(),
+                io_outputs: Vec::new(),
+            },
+        ],
+        routing: PodRoutingPolicy {
+            entry_agents: vec!["coder".into()],
+            allowed_mentions: BTreeMap::new(),
+            mergers: BTreeSet::from(["checker".into()]),
+        },
+        max_unsealed_idle_nudges: None,
+    };
+    let graph = GraphDefinition {
+        name: "turn-boundary".into(),
+        alias: None,
+        description: String::new(),
+        quota: Quota::default(),
+        max_parallel_pods: 1,
+        output_bindings: BTreeMap::new(),
+        nodes: vec![NodeDefinition {
+            name: "s1".into(),
+            alias: None,
+            dependencies: Vec::new(),
+            inputs: BTreeMap::new(),
+            contract: StepContract::default(),
+            start_gate: None,
+            workers: vec![pod_tpl],
+            join_rule: JoinRule::All,
+        }],
+    };
+    let run = h
+        .api
+        .create_run(&pub_actor, graph, BTreeMap::new(), "req-boundary-1")
+        .unwrap();
+    let rid = &run.meta.id;
+    let wid = format!("{rid}:s1:pair");
+    let coder_id = format!("{wid}:coder");
+    let checker_id = format!("{wid}:checker");
+    h.settle(rid);
+
+    // Simulate `coder` mid-turn (`AgentPhase::Active`) when calling `@checker` via MCP:
+    let kubelet = Actor::controller("kubelet-test");
+    let mut coder_active = h.api.get_agent(&coder_id).unwrap();
+    coder_active.status.phase = AgentPhase::Active;
+    h.api
+        .report_agent_status(
+            &kubelet,
+            &coder_id,
+            &coder_active.status,
+            coder_active.meta.revision,
+        )
+        .unwrap();
+
+    let coder_actor = Actor::agent(rid, &wid, &coder_id);
+    h.tools
+        .execute(
+            &coder_actor,
+            AgentToolCall::Mention {
+                target: MentionTarget::AgentName("checker".into()),
+                summary: "mid-turn mention before write_paths check".into(),
+                detail: None,
+                branch_ref: Some("feat-coder".into()),
+                impact: SignalImpact::AltersNextDecision,
+            },
+        )
+        .unwrap();
+
+    // Scheduler MUST defer routing while `coder` is still `Active`!
+    h.scheduler.reconcile_run(rid, 8).unwrap();
+    assert!(
+        h.api.get_agent(&checker_id).unwrap().spec.inbox.is_empty(),
+        "Mention must stay queued until sender finishes turn"
+    );
+
+    // Once `coder` completes turn cleanly (`Idle`), Scheduler delivers the queued `Mention`!
+    let mut coder_idle = h.api.get_agent(&coder_id).unwrap();
+    coder_idle.status.phase = AgentPhase::Idle;
+    h.api
+        .report_agent_status(
+            &kubelet,
+            &coder_id,
+            &coder_idle.status,
+            coder_idle.meta.revision,
+        )
+        .unwrap();
+    h.scheduler.reconcile_run(rid, 8).unwrap();
+    assert_eq!(h.api.get_agent(&checker_id).unwrap().spec.inbox.len(), 1);
+
+    // Conversely, if `coder` calls `@checker` mid-turn and then FAILS `write_paths` sandbox (`AgentPhase::Failed`),
+    // the queued `Mention` is discarded without waking `checker`!
+    let mut coder_active2 = h.api.get_agent(&coder_id).unwrap();
+    coder_active2.status.phase = AgentPhase::Active;
+    h.api
+        .report_agent_status(
+            &kubelet,
+            &coder_id,
+            &coder_active2.status,
+            coder_active2.meta.revision,
+        )
+        .unwrap();
+    h.tools
+        .execute(
+            &coder_actor,
+            AgentToolCall::Mention {
+                target: MentionTarget::AgentName("checker".into()),
+                summary: "tainted mention from violating turn".into(),
+                detail: None,
+                branch_ref: Some("feat-coder".into()),
+                impact: SignalImpact::AltersNextDecision,
+            },
+        )
+        .unwrap();
+    let mut coder_failed = h.api.get_agent(&coder_id).unwrap();
+    coder_failed.status.phase = AgentPhase::Failed;
+    coder_failed.status.last_error = Some("SANDBOX_VIOLATION".into());
+    h.api
+        .report_agent_status(
+            &kubelet,
+            &coder_id,
+            &coder_failed.status,
+            coder_failed.meta.revision,
+        )
+        .unwrap();
+    h.scheduler.reconcile_run(rid, 8).unwrap();
+    assert_eq!(
+        h.api.get_agent(&checker_id).unwrap().spec.inbox.len(),
+        1,
+        "tainted Mention from Failed turn must be discarded"
+    );
+}
+
+#[tokio::test]
+async fn agent_mcp_scoped_primitives_materializer_and_bidirectional_cli_ir() {
+    use agentgenome::adapter::ToolMcpMount;
+    use agentgenome::cli::agent_mcp::{AgentPodEnv, filtered_tool_schemas, handle_agent_rpc};
+    use agentgenome::core::controller::LocalWorktreeMaterializer;
+    use agentgenome::core::protocol::ports::WorkspaceMaterializer;
+    use serde_json::json;
+
+    // 1. Scoped `tools/list` & `LocalWorktreeMaterializer` path-traversal defense
+    let restricted_env = AgentPodEnv {
+        endpoint: "http://127.0.0.1:9".into(),
+        token: "tok".into(),
+        worktree: PathBuf::from("/tmp"),
+        mount_branch: "feat-coder".into(),
+        granted_tools: BTreeSet::from(["diff".into(), "mention".into()]),
+    };
+    let listed = filtered_tool_schemas(&restricted_env);
+    let names: BTreeSet<&str> = listed
+        .iter()
+        .filter_map(|v| v.get("name").and_then(|n| n.as_str()))
+        .collect();
+    assert_eq!(names, BTreeSet::from(["diff", "mention"]));
+
+    let denied_call = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "merge", "arguments": { "summary": "nope" } }
+        }),
+        &restricted_env,
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(denied_call["result"]["isError"], true);
+
+    let traversal_dir = TempDir::new().unwrap();
+    let traversal_err = LocalWorktreeMaterializer
+        .read_output(traversal_dir.path(), "../escape.txt")
+        .unwrap_err();
+    assert_eq!(traversal_err.code, ErrorCode::InvalidArgument);
+
+    // 2. Downward `ToolMcpMount` IR + Upward `stream-json` `tool_use` / `tool_result` / `usage` folding
+    let mount = ToolMcpMount {
+        server_name: "agentgenome_pod".into(),
+        executable: PathBuf::from("/usr/local/bin/agentgenome"),
+        args: vec!["agent-mcp".into()],
+        env: BTreeMap::from([(
+            "AGENTGENOME_ENDPOINT".into(),
+            "http://127.0.0.1:18731".into(),
+        )]),
+        mcp_config_file: PathBuf::from("/tmp/rt/a1.mcp.json"),
+    };
+    let sample_spec = ContainerStartSpec {
+        run_id: "r1".into(),
+        node_id: "r1:n1".into(),
+        worker_id: "r1:n1:w1".into(),
+        agent_id: "r1:n1:w1:coder".into(),
+        agent_ref: "agent:coder".into(),
+        model: Some("dfmodel".into()),
+        instructions: "implement".into(),
+        worktree_path: "/tmp/wt".into(),
+        host_tools: Vec::new(),
+        granted_tools: vec!["diff".into(), "mention".into()],
+        bootstrap: agentgenome::core::protocol::primitives::AgentBootstrapBundle {
+            run_id: "r1".into(),
+            node_id: "r1:n1".into(),
+            worker_id: "r1:n1:w1".into(),
+            agent_id: "r1:n1:w1:coder".into(),
+            worker_goal: "ship".into(),
+            mount_branch: "feat-coder".into(),
+            worktree_path: "/tmp/wt".into(),
+            pod_peers: vec!["checker".into()],
+            write_paths: vec!["src/**".into()],
+            io_inputs: Vec::new(),
+            io_outputs: vec!["out/bundle.txt".into()],
+            is_merger: false,
+            node_required_outputs: vec!["bundle".into()],
+            memory_map: Vec::new(),
+        },
+        tool_endpoint: Some("http://127.0.0.1:18731".into()),
+        tool_token: Some("ag-tok".into()),
+    };
+    let turn_in = TurnInput {
+        delivery_seq: 1,
+        messages: Vec::new(),
+    };
+
+    let qoder = CliDriver {
+        vendor: CliVendor::Qoder,
+        executable: "qodercli".into(),
+        model: None,
+    };
+    let q_launch = qoder
+        .build_launch(&sample_spec, &turn_in, None, Some(&mount))
+        .unwrap();
+    assert!(q_launch.args.contains(&"--mcp-config".to_string()));
+    assert!(q_launch.args.contains(&"--strict-mcp-config".to_string()));
+    assert!(
+        q_launch
+            .args
+            .contains(&"mcp__agentgenome_pod__*".to_string())
+    );
+    assert_eq!(
+        q_launch
+            .env
+            .get("AGENTGENOME_GRANTED_TOOLS")
+            .map(String::as_str),
+        Some("diff,mention")
+    );
+
+    let codex = CliDriver {
+        vendor: CliVendor::Codex,
+        executable: "codex".into(),
+        model: None,
+    };
+    let c_launch = codex
+        .build_launch(&sample_spec, &turn_in, Some("thr-1"), Some(&mount))
+        .unwrap();
+    assert!(
+        c_launch
+            .args
+            .iter()
+            .any(|a| a.starts_with("mcp_servers.agentgenome_pod.command="))
+    );
+    assert!(c_launch.args.iter().any(|a| {
+        a == r#"mcp_servers.agentgenome_pod.env.AGENTGENOME_ENDPOINT="http://127.0.0.1:18731""#
+    }));
+    assert!(c_launch.args.contains(&"resume".to_string()));
+
+    let mut parsed = Vec::new();
+    for line in [
+        r#"{"type":"system","subtype":"init","session_id":"s-99"}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu-1","name":"mcp__agentgenome_pod__diff"},{"type":"text","text":"checked diff"}]}}"#,
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-1","is_error":false}]}}"#,
+        r#"{"type":"result","subtype":"success","result":"done","usage":{"input_tokens":120,"output_tokens":30}}"#,
+    ] {
+        parsed.extend(qoder.parse_event_lines(line));
+    }
+    let (obs, _) = fold_events(&parsed, false, false, None, None, None);
+    assert_eq!(obs.phase, AgentPhase::Idle);
+    assert_eq!(obs.session_ref.as_deref(), Some("s-99"));
+    assert_eq!(obs.usage.tool_calls, Some(1));
+    assert_eq!(obs.usage.tokens, Some(150));
+
+    // 3. End-to-end HTTP roundtrip: `agent-mcp` `merge` with workspace-relative `output_files` seals Run!
+    let dir = TempDir::new().unwrap();
+    let mock = Arc::new(MockRuntime::default());
+    let mut extra: BTreeMap<String, Arc<dyn AgentRuntime>> = BTreeMap::new();
+    extra.insert("mock".into(), Arc::clone(&mock) as Arc<dyn AgentRuntime>);
+    let sys = launch_system(BootstrapConfig {
+        data_dir: dir.path().join("data"),
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        publisher_token: "pub-tok".into(),
+        extra_runtimes: extra,
+    })
+    .await
+    .unwrap();
+
+    let client = CoreClient::new(&sys.server.endpoint, "pub-tok", Duration::from_secs(5)).unwrap();
+    // Single-agent Pod mounted directly on `main` (matches `examples/create-sop` mergers):
+    // uncommitted `out/bundle.txt` on `main` + `agent-mcp` `merge` must NOT fail with `HEAD_MOVED`!
+    let w_tpl = single_agent_worker("merger_pod", &[], small_quota());
+    let graph = GraphDefinition {
+        name: "mcp-merge-e2e".into(),
+        alias: None,
+        description: String::new(),
+        quota: Quota::default(),
+        max_parallel_pods: 1,
+        output_bindings: BTreeMap::new(),
+        nodes: vec![NodeDefinition {
+            name: "n1".into(),
+            alias: None,
+            dependencies: Vec::new(),
+            inputs: BTreeMap::new(),
+            contract: StepContract {
+                required_outputs: BTreeSet::from(["bundle".into()]),
+                description: "materialize relative file via WorkspaceMaterializer".into(),
+                verifier: None,
+            },
+            start_gate: None,
+            workers: vec![w_tpl],
+            join_rule: JoinRule::All,
+        }],
+    };
+    let created = client
+        .create_run(graph, BTreeMap::new(), "mcp-e2e-1")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let aid = format!("{}:n1:merger_pod:main", created.meta.id);
+    let started = mock
+        .inner
+        .lock()
+        .unwrap()
+        .started
+        .get(&aid)
+        .cloned()
+        .expect("container started");
+    let wt_path = PathBuf::from(&started.worktree_path);
+    fs::create_dir_all(wt_path.join("out")).unwrap();
+    fs::write(wt_path.join("out/bundle.txt"), b"materialized-payload\n").unwrap();
+
+    let pod_env = AgentPodEnv {
+        endpoint: started.tool_endpoint.unwrap(),
+        token: started.tool_token.unwrap(),
+        worktree: wt_path,
+        mount_branch: "main".into(),
+        granted_tools: BTreeSet::from(["*".into()]),
+    };
+    let merge_resp = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "merge",
+                "arguments": {
+                    "summary": "sealed via relative output_files",
+                    "output_files": { "bundle": "out/bundle.txt" },
+                    "seal_pod": true
+                }
+            }
+        }),
+        &pod_env,
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(merge_resp["result"]["isError"], false, "{merge_resp}");
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        sys.api.get_run(&created.meta.id).unwrap().status.phase,
+        RunPhase::Succeeded
+    );
+    sys.server.shutdown();
+}
+
+#[tokio::test]
+async fn orthogonal_package_registry_runtime_profile_and_artifact_export_e2e() {
+    use agentgenome::cli::agent_mcp::{AgentPodEnv, handle_agent_rpc};
+    use agentgenome::cli::daemon::DaemonRecord;
+    use agentgenome::cli::mcp::handle_rpc_message;
+    use agentgenome::cli::packages::RuntimeProfile;
+    use agentgenome::core::controller::LocalWorktreeMaterializer;
+    use serde_json::json;
+
+    let tmp = TempDir::new().unwrap();
+    let ag_home = tmp.path().join("ag-home");
+    fs::create_dir_all(&ag_home).unwrap();
+
+    // 1. Host RuntimeProfile binds `mock` (with no forced model) for portable SOPs that omit `spec.runtime`,
+    //    while pinned packages (`create-sop` with `requireExactModel: true`) keep their exact runtime!
+    let prof = RuntimeProfile {
+        backend: "mock".into(),
+        model: None,
+    };
+    prof.save(&ag_home, true).unwrap();
+
+    // 2. Build a portable `release-guard` SOP package WITHOUT `spec.runtime`, including a `⏸ startGate`!
+    let pkg_src = tmp.path().join("release-guard-src");
+    fs::create_dir_all(pkg_src.join("agents")).unwrap();
+    fs::create_dir_all(pkg_src.join("spec")).unwrap();
+    fs::create_dir_all(pkg_src.join("tests/sample")).unwrap();
+    fs::write(
+        pkg_src.join("genome.yaml"),
+        r#"apiVersion: agentgenome.io/v1
+kind: Genome
+metadata:
+  name: release-guard
+  alias: "Pre-Release Safety & Checksum SOP"
+  version: 0.1.0
+  description: "Read-only audit -> human approval gate -> verified release bundle"
+spec:
+  quota:
+    maxProviderCalls: 10
+    maxToolCalls: 20
+    maxTokens: 50000
+    maxWallSecs: 120
+    maxDepth: 3
+  maxParallelPods: 1
+  io:
+    inputs: [repo_manifest]
+    outputs:
+      release_bundle: { fromNode: pack_bundle, key: release_bundle }
+  nodes:
+    - id: pack_bundle
+      alias: "Build Verified Release Bundle"
+      dependencies: []
+      startGate: "Approve audited scope before building release bundle"
+      inputs:
+        repo_manifest: { fromRunInput: repo_manifest }
+      contract:
+        description: "Verified release archive"
+        requiredOutputs: [release_bundle]
+        verifier: spec/verify_bundle.py
+      joinRule: all
+      workers:
+        - id: pack_pod
+          alias: "Pack & Checksum Pod"
+          goal: "produce verified release_bundle"
+          dependsOn: []
+          quota:
+            maxProviderCalls: 6
+            maxToolCalls: 12
+            maxTokens: 30000
+            maxWallSecs: 90
+            maxDepth: 2
+          permissions:
+            allowedTools: [merge, put_artifact]
+            allowShell: false
+            allowExpand: false
+            allowMerge: true
+          routing:
+            entryAgents: [packer]
+            mergers: [packer]
+          agents:
+            - name: packer
+              alias: "Release Packer"
+              ref: agents/packer.md
+              mountBranch: main
+"#,
+    )
+    .unwrap();
+    fs::write(
+        pkg_src.join("agents/packer.md"),
+        r#"---
+name: packer
+alias: Release Packer
+role: author
+host_tools: []
+primitives: [merge, put_artifact]
+write_paths: ["out/release_bundle.txt"]
+io:
+  inputs: [inputs/repo_manifest]
+  outputs: [out/release_bundle.txt]
+---
+Write `out/release_bundle.txt` and seal with `merge`.
+"#,
+    )
+    .unwrap();
+    fs::write(
+        pkg_src.join("spec/verify_bundle.py"),
+        "import pathlib, sys\np = pathlib.Path('out/release_bundle.txt')\nsys.exit(0 if p.is_file() and 'sha256-ok' in p.read_text() else 1)\n",
+    )
+    .unwrap();
+    fs::write(pkg_src.join("tests/sample/repo_manifest.json"), b"{}\n").unwrap();
+
+    let tar_path = tmp.path().join("release-guard.tar.gz");
+    let tar_ok = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&tar_path)
+        .arg("-C")
+        .arg(&pkg_src)
+        .arg(".")
+        .status()
+        .unwrap();
+    assert!(tar_ok.success());
+
+    // 3. Start in-process server with `MockRuntime` and attach `daemon.json` in `ag_home`
+    let mock = Arc::new(MockRuntime::default());
+    let mut extra: BTreeMap<String, Arc<dyn AgentRuntime>> = BTreeMap::new();
+    extra.insert("mock".into(), Arc::clone(&mock) as Arc<dyn AgentRuntime>);
+    let sys = launch_system(BootstrapConfig {
+        data_dir: ag_home.join("srv"),
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        publisher_token: "pub-tok".into(),
+        extra_runtimes: extra,
+    })
+    .await
+    .unwrap();
+    fs::write(
+        ag_home.join("daemon.json"),
+        serde_json::to_string_pretty(&DaemonRecord {
+            endpoint: sys.server.endpoint.clone(),
+            token: "pub-tok".into(),
+            pid: std::process::id(),
+            data_dir: ag_home.display().to_string(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Simulate a completed `create-sop` Run whose `package_archive` output holds `release-guard.tar.gz`
+    let client = CoreClient::new(&sys.server.endpoint, "pub-tok", Duration::from_secs(5)).unwrap();
+    let gen_graph = GraphDefinition {
+        name: "create-sop-sim".into(),
+        alias: None,
+        description: String::new(),
+        quota: Quota::default(),
+        max_parallel_pods: 1,
+        output_bindings: BTreeMap::new(),
+        nodes: vec![NodeDefinition {
+            name: "emit".into(),
+            alias: None,
+            dependencies: Vec::new(),
+            inputs: BTreeMap::new(),
+            contract: StepContract {
+                required_outputs: BTreeSet::from(["package_archive".into()]),
+                description: "emit tar.gz".into(),
+                verifier: None,
+            },
+            start_gate: None,
+            workers: vec![single_agent_worker("builder", &[], small_quota())],
+            join_rule: JoinRule::All,
+        }],
+    };
+    let gen_run = client
+        .create_run(gen_graph, BTreeMap::new(), "sim-create-sop-1")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let builder_aid = format!("{}:emit:builder:main", gen_run.meta.id);
+    let builder_spec = mock
+        .inner
+        .lock()
+        .unwrap()
+        .started
+        .get(&builder_aid)
+        .cloned()
+        .unwrap();
+    fs::copy(
+        &tar_path,
+        Path::new(&builder_spec.worktree_path).join("pkg.tar.gz"),
+    )
+    .unwrap();
+    let seal_gen = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "merge",
+                "arguments": {
+                    "summary": "emit package_archive",
+                    "output_files": { "package_archive": "pkg.tar.gz" },
+                    "seal_pod": true
+                }
+            }
+        }),
+        &AgentPodEnv {
+            endpoint: builder_spec.tool_endpoint.unwrap(),
+            token: builder_spec.tool_token.unwrap(),
+            worktree: PathBuf::from(&builder_spec.worktree_path),
+            mount_branch: "main".into(),
+            granted_tools: BTreeSet::from(["*".into()]),
+        },
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(seal_gen["result"]["isError"], false);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // 4. Step 1 -> `ag_install_package(from_run_id)` registers `release-guard` into `~/.agentgenome/packages/release-guard`!
+    let inst_resp = handle_rpc_message(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "ag_install_package",
+                "arguments": { "from_run_id": gen_run.meta.id }
+            }
+        }),
+        Some(&ag_home),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inst_resp["result"]["isError"], false, "{inst_resp}");
+    assert_eq!(
+        inst_resp["result"]["structuredContent"]["package"]["name"],
+        "release-guard"
+    );
+
+    // `ag_connect` discovers both `create-sop` (pinned `qoder`) and `release-guard` (portable)!
+    let conn_resp = handle_rpc_message(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "ag_connect", "arguments": {} }
+        }),
+        Some(&ag_home),
+    )
+    .await
+    .unwrap();
+    let pkgs = conn_resp["result"]["structuredContent"]["packages"]
+        .as_array()
+        .unwrap();
+    assert!(
+        pkgs.iter()
+            .any(|p| p["name"] == "create-sop" && p["has_pinned_runtime"] == true)
+    );
+    assert!(
+        pkgs.iter()
+            .any(|p| p["name"] == "release-guard" && p["has_pinned_runtime"] == false)
+    );
+
+    // 5. Step 2 -> Invoke `ag_draft_package` BY PACKAGE NAME (`"release-guard"`) at 0 tokens!
+    let draft_resp = handle_rpc_message(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "ag_draft_package",
+                "arguments": { "package": "release-guard" }
+            }
+        }),
+        Some(&ag_home),
+    )
+    .await
+    .unwrap();
+    assert_eq!(draft_resp["result"]["isError"], false, "{draft_resp}");
+    assert_eq!(draft_resp["result"]["structuredContent"]["backend"], "mock");
+    assert_eq!(draft_resp["result"]["structuredContent"]["model"], "");
+    let rg_run_id = draft_resp["result"]["structuredContent"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 6. Step 3 & 4 -> `ag_apply_run` pauses at `⏸ startGate`, `ag_approve_gate` unlocks, and `ag_export_outputs` writes verified deliverable!
+    let manifest_file = tmp.path().join("input_manifest.json");
+    fs::write(&manifest_file, b"{\"service\":\"payments\"}\n").unwrap();
+    let apply_resp = handle_rpc_message(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "ag_apply_run",
+                "arguments": {
+                    "run_id": rg_run_id,
+                    "inputs": { "repo_manifest": manifest_file.display().to_string() }
+                }
+            }
+        }),
+        Some(&ag_home),
+    )
+    .await
+    .unwrap();
+    assert_eq!(apply_resp["result"]["isError"], false);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let node_id = format!("{rg_run_id}:pack_bundle");
+    assert_eq!(
+        sys.api.get_node(&node_id).unwrap().status.phase,
+        NodePhase::Pending,
+        "must remain paused at human startGate before approval"
+    );
+
+    let packer_aid = format!("{rg_run_id}:pack_bundle:pack_pod:packer");
+    // Keep `packer` in `AgentPhase::Active` while its turn is executing (realistic CLI turn):
+    mock.inner
+        .lock()
+        .unwrap()
+        .active_agents
+        .insert(packer_aid.clone());
+
+    let gate_resp = handle_rpc_message(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "ag_approve_gate",
+                "arguments": { "run_id": rg_run_id, "node_id": node_id }
+            }
+        }),
+        Some(&ag_home),
+    )
+    .await
+    .unwrap();
+    assert_eq!(gate_resp["result"]["isError"], false);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let packer_spec = mock
+        .inner
+        .lock()
+        .unwrap()
+        .started
+        .get(&packer_aid)
+        .cloned()
+        .expect("packer started after gate approval");
+    assert_eq!(
+        packer_spec.model, None,
+        "portable SOP must not pass empty -m flag"
+    );
+    let packer_wt = PathBuf::from(&packer_spec.worktree_path);
+    fs::create_dir_all(packer_wt.join("out")).unwrap();
+    fs::write(
+        packer_wt.join("out/release_bundle.txt"),
+        b"bundle-v1:sha256-ok\n",
+    )
+    .unwrap();
+
+    let seal_rg = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "merge",
+                "arguments": {
+                    "summary": "verified release bundle",
+                    "output_files": { "release_bundle": "out/release_bundle.txt" },
+                    "seal_pod": true
+                }
+            }
+        }),
+        &AgentPodEnv {
+            endpoint: packer_spec.tool_endpoint.unwrap(),
+            token: packer_spec.tool_token.unwrap(),
+            worktree: packer_wt,
+            mount_branch: "main".into(),
+            granted_tools: BTreeSet::from(["merge".into(), "put_artifact".into()]),
+        },
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(seal_rg["result"]["isError"], false);
+
+    // Finish container turn (`Active -> Idle`) -> sandbox passes -> `verify_bundle.py` seals Pod!
+    mock.inner.lock().unwrap().active_agents.remove(&packer_aid);
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    // Also verify `requireExactModel: true` rejects conflicting override or `auto` fallback!
+    let conflict_ovr = handle_rpc_message(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "ag_compile_package",
+                "arguments": { "package": "create-sop", "model": "other-model" }
+            }
+        }),
+        Some(&ag_home),
+    )
+    .await
+    .unwrap();
+    assert_eq!(conflict_ovr["result"]["isError"], true);
+
+    let out_dir = tmp.path().join("exported-dist");
+    let export_resp = handle_rpc_message(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "ag_export_outputs",
+                "arguments": {
+                    "run_id": rg_run_id,
+                    "out_dir": out_dir.display().to_string()
+                }
+            }
+        }),
+        Some(&ag_home),
+    )
+    .await
+    .unwrap();
+    assert_eq!(export_resp["result"]["isError"], false, "{export_resp}");
+    assert_eq!(
+        fs::read_to_string(out_dir.join("release_bundle")).unwrap(),
+        "bundle-v1:sha256-ok\n"
+    );
+
+    sys.server.shutdown();
 }

@@ -101,8 +101,139 @@ impl Scheduler {
         changed |= self.process_intents(run_id)?;
         changed |= self.promote_ready_nodes(&run)?;
         changed |= self.allocate_ready_workers(&run)?;
+        changed |= self.reconcile_pod_feedback_and_stalls(&run.meta.id)?;
         changed |= self.join_waiting_parents(&run.meta.id)?;
         changed |= self.converge_nodes_and_run(&run.meta.id)?;
+        Ok(changed)
+    }
+
+    fn reconcile_pod_feedback_and_stalls(&self, run_id: &str) -> Result<bool> {
+        let pending_intents = self.api.list_pending_intents(run_id)?;
+        let workers_with_intents: BTreeSet<&str> = pending_intents
+            .iter()
+            .map(|r| r.worker_id.as_str())
+            .collect();
+        let mut changed = false;
+
+        for mut w in self.api.list_workers_by_run(run_id)? {
+            if !w.spec.allocated
+                || w.spec.desired != DesiredState::Running
+                || w.spec.awaiting_children
+                || w.status.phase != WorkerPhase::Running
+            {
+                continue;
+            }
+            let agents = self.api.list_agents_by_worker(&w.meta.id)?;
+            if agents.is_empty() {
+                continue;
+            }
+
+            // 1. Negative-feedback transition: wake merger when a merge or verifier gate was rejected
+            if w.status.conflict_seq > w.spec.ack_conflict_seq {
+                let diag: Vec<String> = w
+                    .status
+                    .merge_conflicts
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{}->{} [{}]",
+                            c.source_branch,
+                            c.target_branch,
+                            c.conflicting_paths.join("; ")
+                        )
+                    })
+                    .collect();
+                let target_idx = select_feedback_agent_idx(&w, &agents);
+                let mut target = agents[target_idx].clone();
+                let arev = target.meta.revision;
+                let seq = target.spec.inbox.last().map(|m| m.seq + 1).unwrap_or(1);
+                target.spec.inbox.push(wake_envelope(
+                    seq,
+                    "scheduler",
+                    format!(
+                        "merge/verifier rejected (reverted): {}. Fix on worktree or @mention author, then retry merge.",
+                        diag.join(" | ")
+                    ),
+                ));
+                target.spec.desired = DesiredState::Running;
+                self.api.update_agent_spec(
+                    &self.actor(),
+                    &target.meta.id,
+                    &target.spec,
+                    arev,
+                    "merge_feedback_wake",
+                )?;
+
+                let wrev = w.meta.revision;
+                w.spec.ack_conflict_seq = w.status.conflict_seq;
+                self.api.update_worker_spec(
+                    &self.actor(),
+                    &w.meta.id,
+                    &w.spec,
+                    wrev,
+                    "ack_merge_conflict",
+                )?;
+                changed = true;
+                continue;
+            }
+
+            // 2. Stall transition: all containers quiescent with zero unread mail/intents before sealing
+            let Some(max_nudges) = w.spec.max_unsealed_idle_nudges else {
+                continue;
+            };
+            if w.spec.pending_merge.is_some() || workers_with_intents.contains(w.meta.id.as_str()) {
+                continue;
+            }
+            let any_ran = agents.iter().any(|a| a.status.delivered_seq > 0);
+            let all_quiescent = agents.iter().all(|a| {
+                a.status.phase.is_quiescent()
+                    && a.spec.inbox.last().map_or(0, |m| m.seq) <= a.status.delivered_seq
+            });
+            if !any_ran || !all_quiescent {
+                continue;
+            }
+
+            let wrev = w.meta.revision;
+            if w.spec.idle_nudges_sent < max_nudges
+                && !w.spec.pod_quota.is_exhausted_by(&w.status.used_quota)
+            {
+                let target_idx = select_feedback_agent_idx(&w, &agents);
+                let mut target = agents[target_idx].clone();
+                let arev = target.meta.revision;
+                let seq = target.spec.inbox.last().map(|m| m.seq + 1).unwrap_or(1);
+                target.spec.inbox.push(wake_envelope(
+                    seq,
+                    "scheduler",
+                    "pod containers are idle but stage contract is not sealed yet; @mention peer or call merge(seal_pod=true) once outputs are ready.".into(),
+                ));
+                target.spec.desired = DesiredState::Running;
+                self.api.update_agent_spec(
+                    &self.actor(),
+                    &target.meta.id,
+                    &target.spec,
+                    arev,
+                    "stall_nudge_wake",
+                )?;
+                w.spec.idle_nudges_sent += 1;
+                self.api.update_worker_spec(
+                    &self.actor(),
+                    &w.meta.id,
+                    &w.spec,
+                    wrev,
+                    "record_stall_nudge",
+                )?;
+            } else {
+                w.spec.desired = DesiredState::Stopped;
+                self.api.update_worker_spec(
+                    &self.actor(),
+                    &w.meta.id,
+                    &w.spec,
+                    wrev,
+                    "reclaim_stalled_pod",
+                )?;
+            }
+            changed = true;
+        }
         Ok(changed)
     }
 
@@ -259,6 +390,10 @@ impl Scheduler {
                     && !w.status.phase.is_terminal()
             })
             .count();
+        let worker_phases: BTreeMap<String, WorkerPhase> = workers
+            .iter()
+            .map(|w| (w.meta.id.as_str().to_owned(), w.status.phase))
+            .collect();
         let done_outputs: BTreeMap<String, BTreeMap<String, ArtifactRef>> = workers
             .iter()
             .filter(|w| w.status.phase == WorkerPhase::Succeeded)
@@ -267,6 +402,23 @@ impl Scheduler {
         let mut changed = false;
         for mut w in workers {
             if w.spec.allocated || w.spec.desired == DesiredState::Stopped {
+                continue;
+            }
+            if w.spec.depends_on.iter().any(|d| {
+                worker_phases
+                    .get(d)
+                    .is_some_and(|p| p.is_terminal() && *p != WorkerPhase::Succeeded)
+            }) {
+                let rev = w.meta.revision;
+                w.spec.desired = DesiredState::Stopped;
+                self.api.update_worker_spec(
+                    &self.actor(),
+                    &w.meta.id,
+                    &w.spec,
+                    rev,
+                    "upstream_dependency_failed",
+                )?;
+                changed = true;
                 continue;
             }
             if active_pods >= run.spec.max_parallel_pods {
@@ -318,6 +470,37 @@ impl Scheduler {
                 .filter(|c| c.spec.parent_worker_id.as_deref() == Some(pid.as_str()))
                 .collect();
             let Some(merged_outputs) = check_join(&children, parent.spec.child_join) else {
+                if !children.is_empty() && children.iter().all(|c| c.status.phase.is_terminal()) {
+                    let prev = parent.meta.revision;
+                    parent.spec.awaiting_children = false;
+                    let paid = parent.spec.parent_agent_id.as_deref().map(str::to_owned);
+                    self.api.update_worker_spec(
+                        &self.actor(),
+                        &parent.meta.id,
+                        &parent.spec,
+                        prev,
+                        "join_sub_workers_failed",
+                    )?;
+                    if let Some(paid) = paid {
+                        let mut agent = self.api.get_agent(&paid)?;
+                        let arev = agent.meta.revision;
+                        let seq = agent.spec.inbox.last().map(|m| m.seq + 1).unwrap_or(1);
+                        agent.spec.inbox.push(wake_envelope(
+                            seq,
+                            "scheduler",
+                            "sub-workers terminated without satisfying join rule".into(),
+                        ));
+                        agent.spec.desired = DesiredState::Running;
+                        self.api.update_agent_spec(
+                            &self.actor(),
+                            &agent.meta.id,
+                            &agent.spec,
+                            arev,
+                            "resume_after_failed_join",
+                        )?;
+                    }
+                    changed = true;
+                }
                 continue;
             };
             self.preempt_siblings(&children, "preempt_sibling")?;
@@ -501,6 +684,24 @@ fn resolve_run_outputs(run: &Run, nodes: Vec<Node>) -> Option<BTreeMap<String, A
             .map(|n| n.status.outputs)
             .unwrap_or_default(),
     )
+}
+
+fn select_feedback_agent_idx(
+    w: &Worker,
+    agents: &[crate::core::protocol::entities::Agent],
+) -> usize {
+    if let Some(ref cid) = w.status.last_conflict_agent_id
+        && let Some(pos) = agents.iter().position(|a| &a.meta.id == cid)
+    {
+        return pos;
+    }
+    if let Some(pos) = agents.iter().position(|a| {
+        w.spec.routing.mergers.contains(&a.spec.name)
+            || w.spec.routing.mergers.contains(&a.spec.role)
+    }) {
+        return pos;
+    }
+    0
 }
 
 fn check_join(workers: &[&Worker], rule: JoinRule) -> Option<BTreeMap<String, ArtifactRef>> {

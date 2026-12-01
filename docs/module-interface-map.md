@@ -20,7 +20,7 @@ rust/src/
 │   │   ├── entities.rs              # Run / Node (Service) / Worker (Pod) / Agent (Container) Spec + Status
 │   │   ├── primitives.rs            # 6 primitives (Fork/Diff/Merge/Mention/Expand/Join) + MemoryIndex + 3-tier Mail
 │   │   ├── cri.rs                   # Single-container runtime interface: trait AgentRuntime (CRI)
-│   │   ├── ports.rs                 # Port traits: StateRepository / ArtifactStore / NamespaceManager / TraceObserver
+│   │   ├── ports.rs                 # Port traits: StateRepository / ArtifactStore / NamespaceManager / WorkspaceMaterializer / TraceObserver
 │   │   ├── graph.rs                 # GraphDefinition (Node DAG + output_bindings) & Worker tree/DAG validator
 │   │   ├── yaml_lite.rs             # Zero-dependency YAML & Markdown frontmatter parser
 │   │   └── compiler.rs              # agentgenome.io/v1 static Compiler (6 admission gates -> CompiledPackage)
@@ -53,7 +53,12 @@ rust/src/
 │
 └── cli/                             # [Outer Shell · L2] Composition root & CLI subcommand dispatcher
     ├── bootstrap.rs                 # Instantiates database + adapter + trace and wires core::server::launch_system()
-    └── mod.rs                       # CLI commands: serve / health / compile / draft / apply / teacher-prepare
+    ├── daemon.rs                    # Auto-starting ~/.agentgenome background daemon manager
+    ├── packages.rs                  # Orthogonal RuntimeProfile + Package registry (<name|path>) + Run output export
+    ├── install.rs                   # Non-destructive /agentgenome host installer (Qoder, Claude, Codex, Pi)
+    ├── mcp.rs                       # Host-facing MCP stdio server (Package · Run · Artifact operations)
+    ├── agent_mcp.rs                 # Container-scoped Pod MCP server & CLI bridge (diff / mention / merge / fork / expand / memory)
+    └── mod.rs                       # CLI commands: install / up / packages / package-install / compile / draft / apply / export / serve
 ```
 
 ---

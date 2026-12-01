@@ -3,7 +3,7 @@
 
 pub mod namespace;
 
-pub use namespace::GitNamespaceManager;
+pub use namespace::{GitNamespaceManager, LocalWorktreeMaterializer};
 
 use crate::core::api::CoreApi;
 use crate::core::protocol::cri::{AgentRuntime, ContainerHandle, ContainerStartSpec, TurnInput};
@@ -238,6 +238,8 @@ impl PodController {
                         target_branch: pm.target_branch,
                         conflicting_paths: vec![format!("VERIFIER_FAILED: {reason}")],
                     }];
+                    worker.status.conflict_seq = worker.status.conflict_seq.saturating_add(1);
+                    worker.status.last_conflict_agent_id = Some(pm.from_agent_id);
                 } else {
                     if pm.target_branch == "main" {
                         worker.status.main_head_rev = new_head_rev.as_str().to_owned();
@@ -270,6 +272,8 @@ impl PodController {
             }
             Ok(MergeOutcome::Conflicted(conflict)) => {
                 worker.status.merge_conflicts = vec![conflict];
+                worker.status.conflict_seq = worker.status.conflict_seq.saturating_add(1);
+                worker.status.last_conflict_agent_id = Some(pm.from_agent_id);
             }
             Err(err) if err.code == ErrorCode::RevisionConflict => {
                 worker.status.merge_conflicts = vec![MergeConflict {
@@ -277,6 +281,8 @@ impl PodController {
                     target_branch: pm.target_branch,
                     conflicting_paths: vec![format!("HEAD_MOVED: {}", err.message)],
                 }];
+                worker.status.conflict_seq = worker.status.conflict_seq.saturating_add(1);
+                worker.status.last_conflict_agent_id = Some(pm.from_agent_id);
             }
             Err(err) => {
                 worker.status.phase = WorkerPhase::Failed;
@@ -406,25 +412,46 @@ impl PodController {
         let handle = rt.start(&start_spec)?;
         let delivered_seq = deliver_pending_mail(rt.as_ref(), &handle, &agent)?;
         let mut obs = rt.observe(&handle)?;
-        if let Some(violated) = check_write_sandbox(
-            self.api.namespaces().as_ref(),
-            pod_dir,
-            &agent.spec.mount_branch,
-            &worker.status.main_head_rev,
-            &agent.spec.write_paths,
-        )? {
+        let turn_just_finished = !matches!(
+            obs.phase,
+            AgentPhase::Waiting | AgentPhase::Starting | AgentPhase::Active
+        ) && (delivered_seq > agent.status.delivered_seq
+            || matches!(
+                agent.status.phase,
+                AgentPhase::Starting | AgentPhase::Active
+            ));
+        if obs.phase == AgentPhase::Unknown {
             let _ = self.api.namespaces().revert_worktree(
                 pod_dir,
                 &agent.spec.mount_branch,
                 &worker.status.main_head_rev,
             );
             obs.phase = AgentPhase::Failed;
-            obs.error = Some(format!("sandbox write_paths violation: `{violated}`"));
-        } else {
-            let _ = self
-                .api
-                .namespaces()
-                .sync_branch_head(pod_dir, &agent.spec.mount_branch);
+            if obs.error.is_none() {
+                obs.error =
+                    Some("container exited with unclosed tool call (ToolEffectUnknown)".into());
+            }
+        } else if turn_just_finished {
+            if let Some(violated) = check_write_sandbox(
+                self.api.namespaces().as_ref(),
+                pod_dir,
+                &agent.spec.mount_branch,
+                &worker.status.main_head_rev,
+                &agent.spec.write_paths,
+            )? {
+                let _ = self.api.namespaces().revert_worktree(
+                    pod_dir,
+                    &agent.spec.mount_branch,
+                    &worker.status.main_head_rev,
+                );
+                obs.phase = AgentPhase::Failed;
+                obs.error = Some(format!("sandbox write_paths violation: `{violated}`"));
+            } else if agent.spec.mount_branch != "main" {
+                let _ = self
+                    .api
+                    .namespaces()
+                    .sync_branch_head(pod_dir, &agent.spec.mount_branch);
+            }
         }
         let next_status = AgentStatus {
             phase: obs.phase,
@@ -503,7 +530,7 @@ impl PodController {
             },
             tool_endpoint: self.tool_endpoint.as_deref().map(str::to_owned),
             tool_token: Some(format!(
-                "agent:{}:{}:{}",
+                "agent|{}|{}|{}",
                 worker.spec.run_id, worker.meta.id, agent.meta.id
             )),
         })

@@ -215,6 +215,9 @@ pub struct WorkerTemplate {
     pub mounts: BTreeMap<String, ArtifactRef>,
     pub agents: Vec<AgentTemplate>,
     pub routing: PodRoutingPolicy,
+    /// Optional cap on consecutive unsealed all-idle cycles before Scheduler reclaims a stalled Pod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_unsealed_idle_nudges: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,6 +244,12 @@ pub struct WorkerSpec {
     pub branches: BTreeMap<String, BranchSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_merge: Option<PendingMergeSpec>,
+    #[serde(default)]
+    pub ack_conflict_seq: u64,
+    #[serde(default)]
+    pub idle_nudges_sent: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_unsealed_idle_nudges: Option<u32>,
     pub allocated: bool,
     pub awaiting_children: bool,
     pub joined_outputs: BTreeMap<String, ArtifactRef>,
@@ -251,6 +260,8 @@ pub struct WorkerSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingMergeSpec {
     pub request_id: String,
+    #[serde(default)]
+    pub from_agent_id: String,
     pub source_branch: String,
     pub target_branch: String,
     pub expected_main_rev: String,
@@ -267,6 +278,10 @@ pub struct WorkerStatus {
     pub main_head_rev: String,
     pub branch_heads: BTreeMap<String, String>,
     pub merge_conflicts: Vec<MergeConflict>,
+    #[serde(default)]
+    pub conflict_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_conflict_agent_id: Option<String>,
     pub used_quota: Usage,
     pub outputs: BTreeMap<String, ArtifactRef>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -72,10 +72,31 @@ This downloads the prebuilt release binary (**macOS Apple Silicon**, **macOS Int
 /agentgenome
 ```
 
-`/agentgenome` connects to your local AgentGenome server (or **starts it automatically in the background** if it isn't running yet). From right inside your chat session, ask it to:
-- **Preview a workflow free (`0` tokens)** and open the live `/trace/live` graph in your browser.
-- **Turn a plain requirement + existing scripts into a reusable SOP** via `create-sop`.
-- **Run a workflow** and pause at `⏸ Human Gates` for your approval before risky changes.
+`/agentgenome` connects to your local AgentGenome server (or **starts it automatically in the background** if it isn't running yet).
+
+### 3. Example: Create, Inspect & Reuse Your Own SOP (`release-guard`)
+
+```text
+# 1) Create once from plain rules (+ optional existing scripts) via built-in `create-sop`:
+> Create a reusable `release-guard` SOP: run a read-only secret scan and ./scripts/check_changelog.py
+  first, pause for my approval, then build a release tarball verified by SHA256.
+  -> Saved to ~/.agentgenome/packages/release-guard & drafted at 0 tokens:
+     http://127.0.0.1:18731/trace/live?run=run-...
+
+# 2) Inspect the graph at 0 tokens in /trace/live, then run & approve the ⏸ gate:
+> Run release-guard on ./repo_manifest.json, pause at the audit gate, and export outputs to ./dist
+
+# 3) Reuse anytime later in any new CLI session (or terminal / CI) by package name:
+> /agentgenome   ->   Run release-guard on ./another-service
+```
+
+```bash
+# Equivalent terminal / CI commands by package name:
+agentgenome packages
+agentgenome draft release-guard
+agentgenome apply <RUN_ID> --input repo_manifest=./repo_manifest.json
+agentgenome export <RUN_ID> --out ./dist
+```
 
 <details>
 <summary><b>Build from source (Rust)</b></summary>

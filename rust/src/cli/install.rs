@@ -2,6 +2,7 @@
 //! `create-sop` v0.3.0 package materializer so standalone release binaries work anywhere.
 
 use super::daemon::resolve_home;
+use super::packages::RuntimeProfile;
 use crate::core::protocol::{Error, Result};
 use serde_json::{Map, Value, json};
 use std::fs;
@@ -18,18 +19,27 @@ description: Connect to the local AgentGenome service (auto-starting it if neede
 
 # AgentGenome (`/agentgenome`)
 
-You are operating the user's local **AgentGenome** workflow control plane from inside this CLI session.
+You are operating the user's local **AgentGenome** workflow control plane across three orthogonal objects (`Package` · `Run` · `Artifact`) bound to the host's `RuntimeProfile`.
 
 ## Immediate Startup Action
-1. Call the `ag_connect` MCP tool first (or run `agentgenome up` if MCP is unavailable in this host).
-   - `ag_connect` connects to the running local AgentGenome service, or **automatically starts the background daemon** in `~/.agentgenome` if it is not running yet.
-   - Report the connected endpoint, the clickable **Live Web Trace** URL (`<endpoint>/trace/live`), and any active/recent Runs concisely.
+1. Call `ag_connect` first (or run `agentgenome up` + `agentgenome packages` if MCP is unavailable).
+   - `ag_connect` connects to the running local service (or **auto-starts `~/.agentgenome`** in the background) and returns:
+     * `trace_live_url` (`<endpoint>/trace/live`)
+     * `runtime` (`~/.agentgenome/runtime.json` default CLI/model binding)
+     * `packages` (all reusable SOPs installed in `~/.agentgenome/packages/<name>`, including `create-sop` and any user-created SOPs)
+     * `recent_runs`
 
-## Standard User Workflows
-- **Preview an existing SOP (`0` tokens):** Call `ag_draft_package` with `pkg_dir` (or omit `pkg_dir` to preview the built-in `create-sop` meta-workflow) and share the returned `view_url` (`http://127.0.0.1:.../trace/live?run=...`) so the user can inspect the visual SVG dependency graph, bottlenecks, and check scripts before spending tokens.
-- **Create a new SOP from plain requirements:** Either run the built-in `create-sop` workflow (`builtin_create_sop_dir` returned by `ag_connect`) or author an `agentgenome.io/v1` directory (`genome.yaml` + `agents/*.md` + `spec/verify_*.py` + `tests/`), validate it at `0` tokens with `ag_compile_package`, and register a draft preview with `ag_draft_package`.
-- **Execute a workflow (`apply`):** Only after the user confirms the inputs/plan, call `ag_apply_run` with `run_id` and `inputs` (`{\"key\": \"/abs/path/to/file\"}`).
-- **Human Approval Gates (`⏸ startGate`):** Poll or inspect progress with `ag_get_run_trace`. If any stage node has `gate_approved == false` with a `start_gate`, show the exact gate prompt to the user and call `ag_approve_gate` **only** after explicit user confirmation.
+## Standard Lifecycle Workflows
+1. **Create a Reusable SOP (`create-sop` -> `Package`):**
+   - Save the user's plain-language requirement to a workspace file (e.g. `.agentgenome-tmp/raw_requirement.md`) and any existing script paths to `.agentgenome-tmp/existing_materials.json` (`{\"scripts\": []}` if none).
+   - Draft & apply `create-sop` via `ag_draft_package` (`package: \"create-sop\"`) -> `ag_apply_run`.
+   - Once `create-sop` succeeds, call `ag_install_package` with `from_run_id` to register the verified `package_archive` into `~/.agentgenome/packages/<name>` so it is permanently reusable across future sessions, and share its `not_applied` `/trace/live` preview link.
+2. **Preview Any SOP at `0` Tokens (`Package` -> Draft `Run`):**
+   - Call `ag_draft_package` with `package` set to an installed package name (e.g. `\"release-guard\"`) or a local directory path, and share the returned `view_url` (`<endpoint>/trace/live?run=<RUN_ID>`).
+3. **Execute, Approve Human Gates & Export Deliverables (`Run` -> `Artifact`):**
+   - After user confirmation, call `ag_apply_run` with `run_id` and file `inputs`.
+   - Monitor with `ag_get_run_trace`; if a stage pauses at a `⏸ startGate` (`gate_approved == false`), display the gate prompt and call `ag_approve_gate` **only** after explicit user approval.
+   - When `Succeeded`, call `ag_export_outputs` to write verified `Run` deliverables into the user's target directory.
 ";
 
 const EMBEDDED_CREATE_SOP: &[(&str, &str)] = &[
@@ -448,6 +458,23 @@ pub fn run_install_cmd(
     };
 
     println!("installed built-in SOP package: {}", pkg_dir.display());
+    if let Some(primary) = targets.first() {
+        let explicit_single = matches!(client_arg, Some(v) if v != "auto" && v != "all");
+        let prof = RuntimeProfile {
+            backend: primary.as_str().to_owned(),
+            model: None,
+        };
+        let saved = prof.save(&ag_home, explicit_single)?;
+        println!(
+            "host runtime profile: backend={}{}",
+            saved.backend,
+            saved
+                .model
+                .as_deref()
+                .map(|m| format!(" model={m}"))
+                .unwrap_or_default()
+        );
+    }
     for c in &targets {
         let paths = install_for_client(*c, &exe, explicit_config_root, explicit_data_dir)?;
         println!(

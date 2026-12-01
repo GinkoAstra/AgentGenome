@@ -2,7 +2,20 @@
 
 Notable changes to AgentGenome are documented in this file.
 
-## Unreleased (`0.2.1-dev`)
+## v0.3.1 - 2026-12-01
+
+### Added
+
+- **Bidirectional Agent Adapter IR (`ToolMcpMount` + `agent-mcp`):** Container-scoped Pod MCP server (`agentgenome agent-mcp`) and CLI bridge (`agentgenome agent-tool`) dynamically exposing granted Pod primitives (`diff`, `mention`, `merge`, `fork`, `expand`, `query_memory`, `put_memory`, `put_artifact`) across Claude Code, Codex, Qoder, and Pi, paired with pluggable `WorkspaceMaterializer` (`output_files` relative path materialization) and full `stream-json` tool/usage event folding.
+- **Orthogonal Outer Lifecycle (`Package` · `Run` · `Artifact` + `RuntimeProfile`):** Added symmetric HTTP artifact retrieval (`GET /v1/artifacts/{sha256}` + `ag_export_outputs` / `agentgenome export`), unified `~/.agentgenome/packages/<name>` registry (`ag_install_package` / `agentgenome package-install`, `<name | path>` addressing), optional `spec.runtime` decoupled via `~/.agentgenome/runtime.json` (with strict `requireExactModel` enforcement), and an end-to-end `release-guard` Quickstart walkthrough.
+
+### Fixed
+
+- **Scheduler Feedback, Stall Reclaim & Turn-Boundary Safe Handoff:** Added automatic merger wakeup on `merge` / `spec/verify_*.py` rejection, bounded unsealed-idle Pod nudge & downstream `depends_on` convergence, turn-boundary intent gating (`Starting|Active` deferred, `Failed|Unknown` discarded), raw porcelain leading-space preservation on `.genome/*` sandbox checks, single-agent `main` self-seal CAS safety, and pipe-delimited container bearer tokens (`agent|<run>|<worker>|<agent>`).
+
+---
+
+## v0.3.0 - 2026-12-01
 
 ### Added
 
