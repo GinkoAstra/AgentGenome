@@ -210,6 +210,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("._"))
+        {
+            continue;
+        }
         let ftype = entry.file_type()?;
         if ftype.is_symlink() {
             return Err(Error::invalid(format!(
@@ -238,6 +245,7 @@ pub fn install_package_archive_bytes(
 
     let verbose_out = Command::new("tar")
         .env("LC_ALL", "C")
+        .env("COPYFILE_DISABLE", "1")
         .arg("-tvzf")
         .arg(&archive_path)
         .output()?;
@@ -253,7 +261,9 @@ pub fn install_package_archive_bytes(
             continue;
         }
         let kind = trimmed.chars().next().unwrap_or('?');
-        if !matches!(kind, '-' | 'd') {
+        // Allow regular files ('-'), directories ('d'), and POSIX PAX extended headers ('x'/'g')
+        // emitted by macOS `bsdtar`, while blocking symlinks ('l'), hardlinks ('h'), and special nodes.
+        if !matches!(kind, '-' | 'd' | 'x' | 'g') {
             return Err(Error::invalid(format!(
                 "package archive cannot contain symlink, hardlink, or special entry (`{trimmed}`)"
             )));

@@ -1967,9 +1967,8 @@ async fn agent_mcp_scoped_primitives_materializer_and_bidirectional_cli_ir() {
         .create_run(graph, BTreeMap::new(), "mcp-e2e-1")
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
-
     let aid = format!("{}:n1:merger_pod:main", created.meta.id);
+    wait_until(|| mock.inner.lock().unwrap().started.contains_key(&aid)).await;
     let started = mock
         .inner
         .lock()
@@ -2010,12 +2009,28 @@ async fn agent_mcp_scoped_primitives_materializer_and_bidirectional_cli_ir() {
     .unwrap();
     assert_eq!(merge_resp["result"]["isError"], false, "{merge_resp}");
 
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    wait_until(|| {
+        sys.api
+            .get_run(&created.meta.id)
+            .map(|r| r.status.phase.is_terminal())
+            .unwrap_or(false)
+    })
+    .await;
     assert_eq!(
         sys.api.get_run(&created.meta.id).unwrap().status.phase,
         RunPhase::Succeeded
     );
     sys.server.shutdown();
+}
+
+async fn wait_until<F: FnMut() -> bool>(mut pred: F) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while std::time::Instant::now() < deadline {
+        if pred() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 #[tokio::test]
@@ -2130,6 +2145,7 @@ Write `out/release_bundle.txt` and seal with `merge`.
 
     let tar_path = tmp.path().join("release-guard.tar.gz");
     let tar_ok = std::process::Command::new("tar")
+        .env("COPYFILE_DISABLE", "1")
         .arg("-czf")
         .arg(&tar_path)
         .arg("-C")
@@ -2191,8 +2207,15 @@ Write `out/release_bundle.txt` and seal with `merge`.
         .create_run(gen_graph, BTreeMap::new(), "sim-create-sop-1")
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
     let builder_aid = format!("{}:emit:builder:main", gen_run.meta.id);
+    wait_until(|| {
+        mock.inner
+            .lock()
+            .unwrap()
+            .started
+            .contains_key(&builder_aid)
+    })
+    .await;
     let builder_spec = mock
         .inner
         .lock()
@@ -2232,7 +2255,13 @@ Write `out/release_bundle.txt` and seal with `merge`.
     .await
     .unwrap();
     assert_eq!(seal_gen["result"]["isError"], false);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_until(|| {
+        sys.api
+            .get_run(&gen_run.meta.id)
+            .map(|r| r.status.phase == RunPhase::Succeeded)
+            .unwrap_or(false)
+    })
+    .await;
 
     // 4. Step 1 -> `ag_install_package(from_run_id)` registers `release-guard` into `~/.agentgenome/packages/release-guard`!
     let inst_resp = handle_rpc_message(
@@ -2355,7 +2384,7 @@ Write `out/release_bundle.txt` and seal with `merge`.
     .await
     .unwrap();
     assert_eq!(gate_resp["result"]["isError"], false);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_until(|| mock.inner.lock().unwrap().started.contains_key(&packer_aid)).await;
 
     let packer_spec = mock
         .inner
@@ -2406,7 +2435,13 @@ Write `out/release_bundle.txt` and seal with `merge`.
 
     // Finish container turn (`Active -> Idle`) -> sandbox passes -> `verify_bundle.py` seals Pod!
     mock.inner.lock().unwrap().active_agents.remove(&packer_aid);
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    wait_until(|| {
+        sys.api
+            .get_run(&rg_run_id)
+            .map(|r| r.status.phase.is_terminal())
+            .unwrap_or(false)
+    })
+    .await;
 
     // Also verify `requireExactModel: true` rejects conflicting override or `auto` fallback!
     let conflict_ovr = handle_rpc_message(
