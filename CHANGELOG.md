@@ -2,6 +2,21 @@
 
 Notable changes to AgentGenome are documented in this file.
 
+## v0.3.2 - 2026-12-03
+
+### Added
+
+- **Centralized `TurnRecord` Persistence & Stateless Adapter:** `PodController` freezes each turn's rendered prompt into `CoreApi` (`input_ref` SHA256) prior to container dispatch and records normalized `AgentEvent` JSONL (`events_ref`), `started_at_ms`, and per-turn `Usage` inside `AgentStatus.turns` (projected into `/trace/live`), leaving `Adapter` purely stateless.
+- **Full Agent MCP Operation Audit & Concise `expand`:** All 8 Pod primitives (`query_memory`, `put_memory`, `put_artifact`, `diff`, `fork`, `merge`, `mention`, `expand`), including read-only queries and rejected calls, are centrally logged in `events` (`agent_tool_called` / `agent_tool_rejected`); `expand` now accepts concise `[{id, goal, ...}]` specs with conserved `Quota` splitting and strict `write_paths` / `host_tools` confinement.
+- **Binary Artifact Streaming (`256 MiB`):** Raised HTTP body limit to `256 MiB` and upgraded `CoreClient::put_artifact` / `POST /v1/artifacts` to raw binary streaming via `x-artifact-media-type` (retaining backwards-compatible JSON Base64 support).
+
+### Fixed
+
+- **Post-Verify Output Sealing & Rollback Safety:** Deferred `merge(output_files=...)` artifact capture until after `main` merge and `spec/verify_*.py` pass, cross-checked declared `outputs` against verified `io.outputs` SHA256 digests, forbade non-`main` `seal_pod` or unsealed output publication, and restored exact `pre_sync_dst` `HEAD` on rollback.
+- **Subprocess Wall-Clock Timeouts, Codex CLI Flags, UTF-8 Paths & Event Tail Window:** Enforced `max_wall_secs` process-group termination on stuck containers and bounded verifier scripts, standardized `Codex` non-interactive execution flags, added `-c core.quotepath=false` for UTF-8 Git paths, fixed root-Pod `expand` join wakeup, and updated `/trace/live` to project the latest 200 events.
+
+---
+
 ## v0.3.1 - 2026-12-01
 
 ### Added

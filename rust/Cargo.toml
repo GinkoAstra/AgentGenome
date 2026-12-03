@@ -1,6 +1,6 @@
 [package]
 name = "agentgenome"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 license = "MIT"
 description = "Hexagonal Agent workflow runtime (Node Service -> Worker Pod -> Agent Container)"
