@@ -82,7 +82,7 @@ impl TraceService {
                 workers: w_views,
             });
         }
-        let recent_events = self.api.watch_events(Some(run_id), 0, 200)?;
+        let recent_events = self.api.recent_run_events(run_id, 200)?;
         Ok(RunTraceProjection {
             run,
             nodes: node_views,

@@ -5,12 +5,9 @@ use crate::core::protocol::graph::GraphDefinition;
 use crate::core::protocol::model::ArtifactRef;
 use crate::core::protocol::primitives::DomainEvent;
 use crate::core::protocol::{Error, ErrorCode, Result};
-use crate::core::server::{
-    ApproveGateRequest, CreateRunRequest, RunDesiredRequest, UploadArtifactRequest,
-};
+use crate::core::server::{ApproveGateRequest, CreateRunRequest, RunDesiredRequest};
 use crate::core::tools::{AgentToolCall, AgentToolOutput};
-use base64::Engine as _;
-use reqwest::header::AUTHORIZATION;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -58,15 +55,18 @@ impl CoreClient {
     }
 
     pub async fn put_artifact(&self, bytes: &[u8], media_type: &str) -> Result<ArtifactRef> {
-        let req = UploadArtifactRequest {
-            media_type: media_type.to_string(),
-            content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        let media = if media_type.trim().is_empty() {
+            "application/octet-stream"
+        } else {
+            media_type
         };
         let resp = self
             .http
             .post(format!("{}/v1/artifacts", self.endpoint))
             .header(AUTHORIZATION, self.bearer())
-            .json(&req)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .header("x-artifact-media-type", media)
+            .body(bytes.to_vec())
             .send()
             .await
             .map_err(|e| Error::new(ErrorCode::Io, e.to_string()))?;

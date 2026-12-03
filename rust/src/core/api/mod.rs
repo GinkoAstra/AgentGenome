@@ -284,6 +284,10 @@ impl CoreApi {
         self.repo.watch_events(run_id, after_seq, limit)
     }
 
+    pub fn recent_run_events(&self, run_id: &str, limit: usize) -> Result<Vec<DomainEvent>> {
+        self.repo.recent_run_events(run_id, limit)
+    }
+
     pub fn record_tool_audit(
         &self,
         run_id: &str,

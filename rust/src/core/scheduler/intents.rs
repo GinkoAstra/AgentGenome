@@ -92,6 +92,7 @@ impl Scheduler {
                 expected_main_rev,
                 summary,
                 outputs,
+                output_files,
                 seal_pod,
             } => self.apply_merge(
                 intent_id,
@@ -102,6 +103,7 @@ impl Scheduler {
                 expected_main_rev,
                 summary,
                 outputs,
+                output_files,
                 seal_pod,
             ),
             PrimitiveIntent::Mention {
@@ -181,12 +183,23 @@ impl Scheduler {
         expected_main_rev: String,
         summary: String,
         outputs: BTreeMap<String, ArtifactRef>,
+        output_files: BTreeMap<String, String>,
         seal_pod: bool,
     ) -> Result<()> {
         let mut worker = self.api.get_worker(worker_id)?;
         let sender = self.api.get_agent(from_agent_id)?;
         if !worker.spec.permissions.allow_merge {
             return Err(crate::Error::unauthorized("pod permissions disallow merge"));
+        }
+        if seal_pod && target_branch != "main" {
+            return Err(crate::Error::invalid(
+                "seal_pod=true requires target_branch to be `main`",
+            ));
+        }
+        if !seal_pod && (!outputs.is_empty() || !output_files.is_empty()) {
+            return Err(crate::Error::invalid(
+                "outputs/output_files can only be published when seal_pod=true",
+            ));
         }
         let mergers = &worker.spec.routing.mergers;
         if !mergers.is_empty()
@@ -207,6 +220,7 @@ impl Scheduler {
             expected_main_rev,
             summary,
             outputs,
+            output_files,
             seal_pod,
         });
         self.api.update_worker_spec(

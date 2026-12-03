@@ -500,6 +500,39 @@ impl StateRepository for SqliteRepository {
         })
     }
 
+    fn recent_run_events(&self, run_id: &str, limit: usize) -> Result<Vec<DomainEvent>> {
+        let limit = limit.clamp(1, 500) as i64;
+        self.pool.read(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT seq, run_id, node_id, worker_id, agent_id, kind, summary, created_at
+                     FROM (
+                         SELECT seq, run_id, node_id, worker_id, agent_id, kind, summary, created_at
+                         FROM events
+                         WHERE run_id = ?1
+                         ORDER BY seq DESC LIMIT ?2
+                     )
+                     ORDER BY seq ASC",
+                )
+                .map_err(sql_err)?;
+            let mut rows = stmt.query(params![run_id, limit]).map_err(sql_err)?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next().map_err(sql_err)? {
+                out.push(DomainEvent {
+                    seq: r.get::<_, i64>(0).map_err(sql_err)?.max(0) as u64,
+                    run_id: r.get(1).map_err(sql_err)?,
+                    node_id: r.get(2).map_err(sql_err)?,
+                    worker_id: r.get(3).map_err(sql_err)?,
+                    agent_id: r.get(4).map_err(sql_err)?,
+                    kind: r.get(5).map_err(sql_err)?,
+                    summary: r.get(6).map_err(sql_err)?,
+                    created_at: r.get(7).map_err(sql_err)?,
+                });
+            }
+            Ok(out)
+        })
+    }
+
     fn get_idempotency(&self, key: &str) -> Result<Option<String>> {
         self.pool.read(|conn| {
             conn.query_row(

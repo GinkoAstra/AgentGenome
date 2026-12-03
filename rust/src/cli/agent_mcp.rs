@@ -405,28 +405,28 @@ pub async fn execute_container_tool(
             let seal_pod = args
                 .get("seal_pod")
                 .and_then(Value::as_bool)
-                .unwrap_or(true);
+                .unwrap_or(target_branch == "main");
 
-            let mut outputs: BTreeMap<String, ArtifactRef> = args
+            let outputs: BTreeMap<String, ArtifactRef> = args
                 .get("outputs")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
 
+            let mut output_files: BTreeMap<String, String> = BTreeMap::new();
             if env.allows("merge")
                 && let Some(files_map) = args.get("output_files").and_then(Value::as_object)
             {
-                // Materialize outputs from `source_branch` worktree if merging from a peer branch,
-                // falling back to current container worktree.
+                // Validate path confinement & existence immediately for fast caller feedback,
+                // while deferring final SHA256 artifact capture until AFTER `PodController` merges and runs verifier.
                 let source_wt = resolve_source_worktree(&env.worktree, &source_branch);
                 for (out_key, rel_val) in files_map {
                     let rel_path = rel_val.as_str().ok_or_else(|| {
                         Error::invalid(format!("output_files.`{out_key}` must be a string path"))
                     })?;
-                    let (bytes, media) = materializer
+                    let _ = materializer
                         .read_output(&source_wt, rel_path)
                         .or_else(|_| materializer.read_output(&env.worktree, rel_path))?;
-                    let art = client.put_artifact(&bytes, &media).await?;
-                    outputs.insert(out_key.clone(), art);
+                    output_files.insert(out_key.clone(), rel_path.to_owned());
                 }
             }
 
@@ -450,6 +450,7 @@ pub async fn execute_container_tool(
                 expected_main_rev,
                 summary,
                 outputs,
+                output_files,
                 seal_pod,
             }
         }

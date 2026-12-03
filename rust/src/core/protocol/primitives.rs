@@ -77,6 +77,8 @@ pub enum PrimitiveIntent {
         expected_main_rev: String,
         summary: String,
         outputs: BTreeMap<String, ArtifactRef>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        output_files: BTreeMap<String, String>,
         seal_pod: bool,
     },
     Mention {

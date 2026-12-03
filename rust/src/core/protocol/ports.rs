@@ -83,6 +83,7 @@ pub trait StateRepository: Send + Sync {
         after_seq: u64,
         limit: usize,
     ) -> Result<Vec<DomainEvent>>;
+    fn recent_run_events(&self, run_id: &str, limit: usize) -> Result<Vec<DomainEvent>>;
 
     // Idempotency
     fn get_idempotency(&self, key: &str) -> Result<Option<String>>;
@@ -97,7 +98,10 @@ pub trait ArtifactStore: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub enum MergeOutcome {
-    Merged { new_head_rev: String },
+    Merged {
+        prev_head_rev: String,
+        new_head_rev: String,
+    },
     Conflicted(MergeConflict),
 }
 

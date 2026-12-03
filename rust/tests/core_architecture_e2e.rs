@@ -227,6 +227,7 @@ impl TestHarness {
                     expected_main_rev: worker.status.main_head_rev,
                     summary: format!("completed {worker_id}"),
                     outputs: BTreeMap::from([(out_key.to_string(), art)]),
+                    output_files: BTreeMap::new(),
                     seal_pod: true,
                 },
             )
@@ -627,6 +628,7 @@ fn pod_namespace_git_worktree_fork_diff_mention_and_merge_closed_loop() {
                 expected_main_rev: worker.status.main_head_rev.clone(),
                 summary: "unauthorized self-merge".into(),
                 outputs: BTreeMap::new(),
+                output_files: BTreeMap::new(),
                 seal_pod: true,
             },
         )
@@ -690,6 +692,7 @@ fn pod_namespace_git_worktree_fork_diff_mention_and_merge_closed_loop() {
                 expected_main_rev: fresh_w.status.main_head_rev,
                 summary: "approved and merged".into(),
                 outputs: BTreeMap::from([("deliverable".into(), deliv)]),
+                output_files: BTreeMap::new(),
                 seal_pod: true,
             },
         )
@@ -1196,6 +1199,7 @@ fn security_and_edge_invariants_hold_under_adversarial_inputs() {
                 expected_main_rev: "0000000000000000000000000000000000000000".into(),
                 summary: "stale rev".into(),
                 outputs: BTreeMap::new(),
+                output_files: BTreeMap::new(),
                 seal_pod: true,
             },
         )
@@ -1217,6 +1221,7 @@ fn security_and_edge_invariants_hold_under_adversarial_inputs() {
                 expected_main_rev: w_after_stale.status.main_head_rev,
                 summary: "fresh rev".into(),
                 outputs: BTreeMap::new(),
+                output_files: BTreeMap::new(),
                 seal_pod: true,
             },
         )
@@ -1493,6 +1498,7 @@ fn scheduler_negative_feedback_verifier_loop_and_stall_reclaim() {
                 expected_main_rev: head_rev,
                 summary: "attempt 1 with wrong output".into(),
                 outputs: BTreeMap::from([("result".into(), bad_art)]),
+                output_files: BTreeMap::new(),
                 seal_pod: true,
             },
         )
@@ -1526,6 +1532,7 @@ fn scheduler_negative_feedback_verifier_loop_and_stall_reclaim() {
                 expected_main_rev: w_after_fail.status.main_head_rev,
                 summary: "attempt 2 fixed verifier check".into(),
                 outputs: BTreeMap::from([("result".into(), good_art)]),
+                output_files: BTreeMap::new(),
                 seal_pod: true,
             },
         )
@@ -2818,6 +2825,421 @@ async fn stateless_adapter_centralized_turn_records_tool_audit_and_simple_expand
             .unwrap_or(false)
     })
     .await;
+
+    sys.server.shutdown();
+}
+
+#[tokio::test]
+async fn large_binary_artifacts_wall_timeouts_post_verify_outputs_and_event_tail_e2e() {
+    use agentgenome::cli::agent_mcp::{AgentPodEnv, handle_agent_rpc};
+    use agentgenome::core::controller::LocalWorktreeMaterializer;
+    use base64::Engine as _;
+    use serde_json::json;
+
+    let tmp = TempDir::new().unwrap();
+    let mock = Arc::new(MockRuntime::default());
+    let mut extra: BTreeMap<String, Arc<dyn AgentRuntime>> = BTreeMap::new();
+    extra.insert("mock".into(), Arc::clone(&mock) as Arc<dyn AgentRuntime>);
+    let sys = launch_system(BootstrapConfig {
+        data_dir: tmp.path().join("srv"),
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        publisher_token: "pub-tok".into(),
+        extra_runtimes: extra,
+    })
+    .await
+    .unwrap();
+    let client = CoreClient::new(&sys.server.endpoint, "pub-tok", Duration::from_secs(15)).unwrap();
+
+    // 1. ISSUE-HTTP-04: 3.2 MB binary artifact upload & download (>2 MiB old Axum default limit!)
+    //     PLUS legacy `application/json` Base64 backwards-compatibility check!
+    let large_payload: Vec<u8> = (0..3_200_000usize).map(|i| (i % 251) as u8).collect();
+    let large_ref = client
+        .put_artifact(
+            &large_payload,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+        .await
+        .unwrap();
+    assert_eq!(large_ref.size, 3_200_000);
+    let roundtrip = client.get_artifact(&large_ref).await.unwrap();
+    assert_eq!(roundtrip, large_payload);
+
+    let json_doc = br#"{"media_type":"user-field","hello":"world"}"#;
+    let json_ref = client
+        .put_artifact(json_doc, "application/json")
+        .await
+        .unwrap();
+    assert_eq!(client.get_artifact(&json_ref).await.unwrap(), json_doc);
+
+    let raw_http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let legacy_json_resp: agentgenome::core::protocol::model::ArtifactRef = raw_http
+        .post(format!("{}/v1/artifacts", sys.server.endpoint))
+        .header("Authorization", "Bearer pub-tok")
+        .json(&json!({
+            "media_type": "text/plain",
+            "content_base64": base64::engine::general_purpose::STANDARD.encode(b"legacy-json-ok")
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        client.get_artifact(&legacy_json_resp).await.unwrap(),
+        b"legacy-json-ok"
+    );
+
+    // 2. ISSUE-CONC-03 (Part A): Container `max_wall_secs` timeout kills stuck `Active` agent & fails Pod!
+    let tight_wall_quota = Quota {
+        max_provider_calls: 10,
+        max_tool_calls: 20,
+        max_tokens: 50_000,
+        max_wall_secs: 1,
+        max_depth: 1,
+    };
+    let stuck_tpl = single_agent_worker("stuck_pod", &[], tight_wall_quota);
+    let stuck_graph = GraphDefinition {
+        name: "wall-timeout-test".into(),
+        alias: None,
+        description: String::new(),
+        quota: Quota::default(),
+        max_parallel_pods: 1,
+        output_bindings: BTreeMap::new(),
+        nodes: vec![NodeDefinition {
+            name: "n1".into(),
+            alias: None,
+            dependencies: Vec::new(),
+            inputs: BTreeMap::new(),
+            contract: StepContract::default(),
+            start_gate: None,
+            workers: vec![stuck_tpl],
+            join_rule: JoinRule::All,
+        }],
+    };
+    let draft_stuck = client
+        .create_draft_run(stuck_graph, BTreeMap::new(), "wall-to-1")
+        .await
+        .unwrap();
+    let stuck_rid = draft_stuck.meta.id.clone();
+    let stuck_aid = format!("{stuck_rid}:n1:stuck_pod:main");
+    mock.inner
+        .lock()
+        .unwrap()
+        .active_agents
+        .insert(stuck_aid.clone());
+    client
+        .set_run_desired(
+            &stuck_rid,
+            agentgenome::core::protocol::entities::DesiredRunState::Running,
+            draft_stuck.meta.revision,
+        )
+        .await
+        .unwrap();
+    wait_until(|| {
+        sys.api
+            .get_run(&stuck_rid)
+            .map(|r| r.status.phase == RunPhase::Failed)
+            .unwrap_or(false)
+    })
+    .await;
+    let timed_out_agent = sys.api.get_agent(&stuck_aid).unwrap();
+    assert_eq!(timed_out_agent.status.phase, AgentPhase::Failed);
+    assert!(
+        timed_out_agent
+            .status
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("wall_time quota exceeded (1s)")
+    );
+    assert!(mock.inner.lock().unwrap().stopped.contains(&stuck_aid));
+
+    // 3. ISSUE-CONC-03 (Part B): Hanging `verify_*.py` is killed on timeout without wedging `PodController`!
+    let pub_actor = Actor::publisher("user");
+    let hang_vfy = sys
+        .api
+        .put_artifact(
+            &pub_actor,
+            b"import time\nwhile True:\n    time.sleep(0.05)\n",
+            "text/x-python",
+        )
+        .unwrap();
+    let mut hang_tpl = single_agent_worker("hang_vfy_pod", &[], tight_wall_quota);
+    hang_tpl
+        .mounts
+        .insert(".genome/spec/verify_hang.py".into(), hang_vfy);
+    let hang_graph = GraphDefinition {
+        name: "vfy-timeout-test".into(),
+        alias: None,
+        description: String::new(),
+        quota: Quota::default(),
+        max_parallel_pods: 1,
+        output_bindings: BTreeMap::new(),
+        nodes: vec![NodeDefinition {
+            name: "n1".into(),
+            alias: None,
+            dependencies: Vec::new(),
+            inputs: BTreeMap::new(),
+            contract: StepContract {
+                required_outputs: BTreeSet::from(["out".into()]),
+                description: "verifier hangs".into(),
+                verifier: Some("spec/verify_hang.py".into()),
+            },
+            start_gate: None,
+            workers: vec![hang_tpl],
+            join_rule: JoinRule::All,
+        }],
+    };
+    let hang_run = client
+        .create_run(hang_graph, BTreeMap::new(), "vfy-hang-1")
+        .await
+        .unwrap();
+    let hang_wid = format!("{}:n1:hang_vfy_pod", hang_run.meta.id);
+    let hang_aid = format!("{hang_wid}:main");
+    wait_until(|| mock.inner.lock().unwrap().started.contains_key(&hang_aid)).await;
+    let hang_spec = mock.inner.lock().unwrap().started[&hang_aid].clone();
+    let hang_wt = PathBuf::from(&hang_spec.worktree_path);
+    fs::write(hang_wt.join("out.txt"), b"x\n").unwrap();
+    let _ = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "merge",
+                "arguments": {
+                    "summary": "triggers hanging verifier",
+                    "output_files": { "out": "out.txt" },
+                    "seal_pod": true
+                }
+            }
+        }),
+        &AgentPodEnv {
+            endpoint: hang_spec.tool_endpoint.unwrap(),
+            token: hang_spec.tool_token.unwrap(),
+            worktree: hang_wt,
+            mount_branch: "main".into(),
+            granted_tools: BTreeSet::from(["merge".into()]),
+        },
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    wait_until(|| {
+        sys.api
+            .get_worker(&hang_wid)
+            .map(|w| w.status.conflict_seq >= 1)
+            .unwrap_or(false)
+    })
+    .await;
+    let hang_w = sys.api.get_worker(&hang_wid).unwrap();
+    assert!(
+        hang_w.status.merge_conflicts[0].conflicting_paths[0].contains("timed out after 1s"),
+        "expected verifier timeout conflict, got: {:?}",
+        hang_w.status.merge_conflicts
+    );
+
+    // 4. Post-Verify Output Materialization (TOCTOU fix: version A at merge call -> version B at turn end -> exports B!)
+    //    AND >200 event tail window in `TraceService::project_run`!
+    let strict_vfy = sys
+        .api
+        .put_artifact(
+            &pub_actor,
+            b"import pathlib, sys\np = pathlib.Path(sys.argv[1]) / 'out/bundle.txt'\nif 'sha256-ok' not in p.read_text():\n    sys.exit('missing sha256-ok')\n",
+            "text/x-python",
+        )
+        .unwrap();
+    let mut toctou_tpl = single_agent_worker("toctou_pod", &[], small_quota());
+    toctou_tpl.agents[0].mount_branch = "feat-author".into();
+    toctou_tpl.agents[0].io_outputs = vec!["out/bundle.txt".into()];
+    toctou_tpl
+        .mounts
+        .insert(".genome/spec/verify_bundle.py".into(), strict_vfy);
+    let toctou_graph = GraphDefinition {
+        name: "post-verify-outputs".into(),
+        alias: None,
+        description: String::new(),
+        quota: Quota::default(),
+        max_parallel_pods: 1,
+        output_bindings: BTreeMap::from([(
+            "final_bundle".into(),
+            agentgenome::core::protocol::entities::OutputBinding {
+                from_node: "n1".into(),
+                key: "bundle".into(),
+            },
+        )]),
+        nodes: vec![NodeDefinition {
+            name: "n1".into(),
+            alias: None,
+            dependencies: Vec::new(),
+            inputs: BTreeMap::new(),
+            contract: StepContract {
+                required_outputs: BTreeSet::from(["bundle".into()]),
+                description: "must publish verified version B, never pre-merge version A".into(),
+                verifier: Some("spec/verify_bundle.py".into()),
+            },
+            start_gate: None,
+            workers: vec![toctou_tpl],
+            join_rule: JoinRule::All,
+        }],
+    };
+    let draft_toctou = client
+        .create_draft_run(toctou_graph, BTreeMap::new(), "toctou-1")
+        .await
+        .unwrap();
+    let toctou_rid = draft_toctou.meta.id.clone();
+    let toctou_wid = format!("{toctou_rid}:n1:toctou_pod");
+    let toctou_aid = format!("{toctou_wid}:main");
+    mock.inner
+        .lock()
+        .unwrap()
+        .active_agents
+        .insert(toctou_aid.clone());
+    client
+        .set_run_desired(
+            &toctou_rid,
+            agentgenome::core::protocol::entities::DesiredRunState::Running,
+            draft_toctou.meta.revision,
+        )
+        .await
+        .unwrap();
+    wait_until(|| {
+        sys.api
+            .get_agent(&toctou_aid)
+            .map(|a| a.status.phase == AgentPhase::Active)
+            .unwrap_or(false)
+    })
+    .await;
+
+    let t_spec = mock.inner.lock().unwrap().started[&toctou_aid].clone();
+    let t_wt = PathBuf::from(&t_spec.worktree_path);
+    fs::create_dir_all(t_wt.join("out")).unwrap();
+    let t_env = AgentPodEnv {
+        endpoint: t_spec.tool_endpoint.unwrap(),
+        token: t_spec.tool_token.unwrap(),
+        worktree: t_wt.clone(),
+        mount_branch: "feat-author".into(),
+        granted_tools: BTreeSet::from(["merge".into(), "put_artifact".into()]),
+    };
+
+    // 4a. Stale `put_artifact` (A) + `merge(outputs: {bundle: stale_ref})` while workspace has verified (B)
+    //     MUST be rejected because `stale_ref` does not match verified `io_outputs` (`out/bundle.txt`)!
+    let stale_ref = client
+        .put_artifact(b"version-A-stale\n", "text/plain")
+        .await
+        .unwrap();
+    fs::write(t_wt.join("out/bundle.txt"), b"version-B-sha256-ok\n").unwrap();
+    let spoof_resp = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "merge",
+                "arguments": {
+                    "summary": "spoofed stale outputs ref",
+                    "outputs": { "bundle": stale_ref },
+                    "seal_pod": true
+                }
+            }
+        }),
+        &t_env,
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(spoof_resp["result"]["isError"], false);
+    mock.inner.lock().unwrap().active_agents.remove(&toctou_aid);
+    wait_until(|| {
+        sys.api
+            .get_worker(&toctou_wid)
+            .map(|w| w.status.conflict_seq >= 1)
+            .unwrap_or(false)
+    })
+    .await;
+    assert_ne!(
+        sys.api.get_run(&toctou_rid).unwrap().status.phase,
+        RunPhase::Succeeded,
+        "stale pre-uploaded ArtifactRef must NOT seal Pod when io_outputs has different verified bytes"
+    );
+
+    // 4b. Now on Turn 2 (`Active`), write version A first, call `merge(output_files=...)` mid-turn,
+    //     then overwrite with verified version B before turn ends -> publishes B!
+    mock.inner
+        .lock()
+        .unwrap()
+        .active_agents
+        .insert(toctou_aid.clone());
+    wait_until(|| {
+        sys.api
+            .get_agent(&toctou_aid)
+            .map(|a| a.status.phase == AgentPhase::Active && a.status.turns.len() >= 2)
+            .unwrap_or(false)
+    })
+    .await;
+    fs::write(t_wt.join("out/bundle.txt"), b"version-A-stale\n").unwrap();
+    let m_resp = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "merge",
+                "arguments": {
+                    "summary": "submitted mid-turn",
+                    "output_files": { "bundle": "out/bundle.txt" },
+                    "seal_pod": true
+                }
+            }
+        }),
+        &t_env,
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(m_resp["result"]["isError"], false);
+
+    // Before turn ends, overwrite `out/bundle.txt` with verified version B (`sha256-ok`)!
+    fs::write(t_wt.join("out/bundle.txt"), b"version-B-sha256-ok\n").unwrap();
+    mock.inner.lock().unwrap().active_agents.remove(&toctou_aid);
+    wait_until(|| {
+        sys.api
+            .get_run(&toctou_rid)
+            .map(|r| r.status.phase == RunPhase::Succeeded)
+            .unwrap_or(false)
+    })
+    .await;
+
+    let done_run = sys.api.get_run(&toctou_rid).unwrap();
+    let published_bytes = client
+        .get_artifact(&done_run.status.outputs["final_bundle"])
+        .await
+        .unwrap();
+    assert_eq!(
+        published_bytes, b"version-B-sha256-ok\n",
+        "published Run output MUST equal verified workspace bytes B, never stale pre-merge bytes A"
+    );
+
+    // Emit >200 events and verify `TraceService::project_run` returns the LATEST 200 events (including #210)!
+    for idx in 1..=210 {
+        sys.api
+            .record_tool_audit(
+                &toctou_rid,
+                None,
+                Some(&toctou_wid),
+                Some(&toctou_aid),
+                "agent_tool_called",
+                &format!("tail-marker-{idx}"),
+            )
+            .unwrap();
+    }
+    let proj = sys.trace.project_run(&toctou_rid).unwrap();
+    assert_eq!(proj.recent_events.len(), 200);
+    assert_eq!(
+        proj.recent_events.last().map(|e| e.summary.as_str()),
+        Some("tail-marker-210")
+    );
 
     sys.server.shutdown();
 }

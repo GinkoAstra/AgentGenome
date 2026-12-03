@@ -11,8 +11,8 @@ use crate::core::protocol::entities::{
     Agent, AgentPhase, AgentStatus, DesiredState, MergeConflict, PendingMergeSpec, TurnRecord,
     Worker, WorkerPhase,
 };
-use crate::core::protocol::model::{Actor, Usage, new_id, now_rfc3339};
-use crate::core::protocol::ports::MergeOutcome;
+use crate::core::protocol::model::{Actor, ArtifactRef, Usage, new_id, now_rfc3339, now_unix_ms};
+use crate::core::protocol::ports::{MergeOutcome, WorkspaceMaterializer};
 use crate::core::protocol::primitives::{
     AgentBootstrapBundle, MailEnvelope, MemoryEntry, MemoryQuery,
 };
@@ -71,18 +71,97 @@ impl PodController {
                 "declared verifier `{vpath}` not found in pod"
             )));
         }
-        let out = std::process::Command::new("python3")
-            .arg(&script)
-            .arg(&shared)
-            .current_dir(&shared)
-            .output()?;
-        if out.status.success() {
-            Ok(None)
-        } else {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let fallback = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            Ok(Some(if err.is_empty() { fallback } else { err }))
+        let timeout_secs = worker.spec.pod_quota.max_wall_secs.clamp(1, 120);
+        run_verifier_with_timeout(&script, &shared, pod_dir, vpath, timeout_secs)
+    }
+
+    fn materialize_verified_outputs(
+        &self,
+        worker: &Worker,
+        target_wt: &Path,
+        declared_outputs: &BTreeMap<String, ArtifactRef>,
+        output_files: &BTreeMap<String, String>,
+        seal_pod: bool,
+    ) -> Result<std::result::Result<BTreeMap<String, ArtifactRef>, String>> {
+        let mut pod_io_digests = std::collections::BTreeSet::new();
+        let mut has_pod_io_outputs = false;
+        if seal_pod {
+            for agent in self.api.list_agents_by_worker(&worker.meta.id)? {
+                for out_rel in &agent.spec.io_outputs {
+                    has_pod_io_outputs = true;
+                    let (bytes, media) =
+                        match LocalWorktreeMaterializer.read_output(target_wt, out_rel) {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                return Ok(Err(format!(
+                                    "cannot read declared io.output `{out_rel}`: {}",
+                                    e.message
+                                )));
+                            }
+                        };
+                    let verified_art = self.api.put_artifact(&self.actor(), &bytes, &media)?;
+                    pod_io_digests.insert(verified_art.sha256);
+                }
+            }
         }
+
+        let mut resolved = BTreeMap::new();
+        for (out_key, art) in declared_outputs {
+            if output_files.contains_key(out_key) {
+                continue;
+            }
+            if let Err(e) = art.validate() {
+                return Ok(Err(format!(
+                    "invalid declared artifact for `{out_key}`: {}",
+                    e.message
+                )));
+            }
+            if let Err(e) = self.api.get_artifact(&self.actor(), art) {
+                return Ok(Err(format!(
+                    "declared artifact `{}` for `{out_key}` missing in store: {}",
+                    art.id, e.message
+                )));
+            }
+            if target_wt.join(out_key).is_file() {
+                let (bytes, media) = match LocalWorktreeMaterializer.read_output(target_wt, out_key)
+                {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        return Ok(Err(format!(
+                            "cannot verify workspace output `{out_key}`: {}",
+                            e.message
+                        )));
+                    }
+                };
+                let actual = self.api.put_artifact(&self.actor(), &bytes, &media)?;
+                if actual.sha256 != art.sha256 {
+                    return Ok(Err(format!(
+                        "declared artifact for `{out_key}` ({}) does not match verified workspace file ({})",
+                        art.sha256, actual.sha256
+                    )));
+                }
+            } else if seal_pod && has_pod_io_outputs && !pod_io_digests.contains(&art.sha256) {
+                return Ok(Err(format!(
+                    "declared artifact for `{out_key}` ({}) does not match any verified pod io.output in workspace",
+                    art.sha256
+                )));
+            }
+            resolved.insert(out_key.clone(), art.clone());
+        }
+        for (out_key, rel_path) in output_files {
+            let (bytes, media) = match LocalWorktreeMaterializer.read_output(target_wt, rel_path) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return Ok(Err(format!(
+                        "missing or invalid output_files.`{out_key}` (`{rel_path}`): {}",
+                        e.message
+                    )));
+                }
+            };
+            let art = self.api.put_artifact(&self.actor(), &bytes, &media)?;
+            resolved.insert(out_key.clone(), art);
+        }
+        Ok(Ok(resolved))
     }
 
     pub fn reconcile_run(&self, run_id: &str) -> Result<usize> {
@@ -205,16 +284,6 @@ impl PodController {
         pm: PendingMergeSpec,
     ) -> Result<()> {
         let rev = worker.meta.revision;
-        let prev_dst_rev = if pm.target_branch == "main" {
-            worker.status.main_head_rev.as_str().to_owned()
-        } else {
-            worker
-                .status
-                .branch_heads
-                .get(&pm.target_branch)
-                .map(|s| s.as_str().to_owned())
-                .unwrap_or_default()
-        };
         let outcome = self.api.namespaces().merge_branch(
             pod_dir,
             &pm.source_branch,
@@ -223,53 +292,92 @@ impl PodController {
             &pm.summary,
         );
         match outcome {
-            Ok(MergeOutcome::Merged { new_head_rev }) => {
-                let verify_err = if pm.seal_pod {
-                    self.verify_pod_contract(&worker, pod_dir)?
-                } else {
-                    None
+            Ok(MergeOutcome::Merged {
+                prev_head_rev,
+                new_head_rev,
+            }) => {
+                let target_wt = GitNamespaceManager::worktree_dir(pod_dir, &pm.target_branch);
+                let gate_res =
+                    (|| -> Result<std::result::Result<BTreeMap<String, ArtifactRef>, String>> {
+                        if pm.seal_pod && pm.target_branch != "main" {
+                            return Ok(Err(
+                                "seal_pod=true requires target_branch to be `main`".into()
+                            ));
+                        }
+                        if !pm.seal_pod && (!pm.outputs.is_empty() || !pm.output_files.is_empty()) {
+                            return Ok(Err(
+                                "outputs/output_files can only be published when seal_pod=true"
+                                    .into(),
+                            ));
+                        }
+                        if pm.seal_pod
+                            && let Some(reason) = self.verify_pod_contract(&worker, pod_dir)?
+                        {
+                            return Ok(Err(reason));
+                        }
+                        self.materialize_verified_outputs(
+                            &worker,
+                            &target_wt,
+                            &pm.outputs,
+                            &pm.output_files,
+                            pm.seal_pod,
+                        )
+                    })();
+                let sealed_gate = match gate_res {
+                    Ok(g) => g,
+                    Err(err) => {
+                        let _ = self.api.namespaces().revert_worktree(
+                            pod_dir,
+                            &pm.target_branch,
+                            &prev_head_rev,
+                        );
+                        return Err(err);
+                    }
                 };
-                if let Some(reason) = verify_err {
-                    let _ = self.api.namespaces().revert_worktree(
-                        pod_dir,
-                        &pm.target_branch,
-                        &prev_dst_rev,
-                    );
-                    worker.status.merge_conflicts = vec![MergeConflict {
-                        source_branch: pm.source_branch,
-                        target_branch: pm.target_branch,
-                        conflicting_paths: vec![format!("VERIFIER_FAILED: {reason}")],
-                    }];
-                    worker.status.conflict_seq = worker.status.conflict_seq.saturating_add(1);
-                    worker.status.last_conflict_agent_id = Some(pm.from_agent_id);
-                } else {
-                    if pm.target_branch == "main" {
-                        worker.status.main_head_rev = new_head_rev.as_str().to_owned();
+                match sealed_gate {
+                    Err(reason) => {
+                        let _ = self.api.namespaces().revert_worktree(
+                            pod_dir,
+                            &pm.target_branch,
+                            &prev_head_rev,
+                        );
+                        worker.status.merge_conflicts = vec![MergeConflict {
+                            source_branch: pm.source_branch,
+                            target_branch: pm.target_branch,
+                            conflicting_paths: vec![format!("VERIFIER_FAILED: {reason}")],
+                        }];
+                        worker.status.conflict_seq = worker.status.conflict_seq.saturating_add(1);
+                        worker.status.last_conflict_agent_id = Some(pm.from_agent_id);
                     }
-                    worker
-                        .status
-                        .branch_heads
-                        .insert(pm.target_branch.as_str().to_owned(), new_head_rev);
-                    worker.status.merge_conflicts.clear();
-                    worker.status.outputs.extend(pm.outputs);
-                    if pm.seal_pod {
-                        worker.status.phase = WorkerPhase::Succeeded;
+                    Ok(verified_outputs) => {
+                        if pm.target_branch == "main" {
+                            worker.status.main_head_rev = new_head_rev.as_str().to_owned();
+                        }
+                        worker
+                            .status
+                            .branch_heads
+                            .insert(pm.target_branch.as_str().to_owned(), new_head_rev);
+                        worker.status.merge_conflicts.clear();
+                        worker.status.outputs.extend(verified_outputs);
+                        if pm.seal_pod {
+                            worker.status.phase = WorkerPhase::Succeeded;
+                        }
+                        let _ = self.api.put_memory(
+                            &self.actor(),
+                            MemoryEntry {
+                                memory_id: new_id("mem"),
+                                run_id: worker.spec.run_id.as_str().to_owned(),
+                                node_id: worker.spec.node_id.as_str().to_owned(),
+                                worker_id: Some(worker.meta.id.as_str().to_owned()),
+                                agent_id: None,
+                                branch: Some(pm.target_branch),
+                                tag: "pod_merged".into(),
+                                summary: pm.summary,
+                                content_ref: None,
+                                created_at: now_rfc3339(),
+                            },
+                        );
                     }
-                    let _ = self.api.put_memory(
-                        &self.actor(),
-                        MemoryEntry {
-                            memory_id: new_id("mem"),
-                            run_id: worker.spec.run_id.as_str().to_owned(),
-                            node_id: worker.spec.node_id.as_str().to_owned(),
-                            worker_id: Some(worker.meta.id.as_str().to_owned()),
-                            agent_id: None,
-                            branch: Some(pm.target_branch),
-                            tag: "pod_merged".into(),
-                            summary: pm.summary,
-                            content_ref: None,
-                            created_at: now_rfc3339(),
-                        },
-                    );
                 }
             }
             Ok(MergeOutcome::Conflicted(conflict)) => {
@@ -421,14 +529,41 @@ impl PodController {
         }
         handle.session_ref = agent.status.session_ref.clone();
         let mut obs = rt.observe(&handle)?;
-        let turn_just_finished = !matches!(
-            obs.phase,
-            AgentPhase::Waiting | AgentPhase::Starting | AgentPhase::Active
-        ) && (delivered_seq > prev_delivered_seq
-            || matches!(
-                agent.status.phase,
-                AgentPhase::Starting | AgentPhase::Active
+        let wall_limit_ms = worker.spec.pod_quota.max_wall_secs.saturating_mul(1_000);
+        let wall_timed_out = wall_limit_ms > 0
+            && matches!(obs.phase, AgentPhase::Starting | AgentPhase::Active)
+            && agent
+                .status
+                .turns
+                .iter()
+                .rev()
+                .find(|t| t.delivery_seq == delivered_seq)
+                .and_then(|t| t.started_at_ms)
+                .is_some_and(|start_ms| now_unix_ms().saturating_sub(start_ms) > wall_limit_ms);
+        if wall_timed_out {
+            let _ = rt.stop(&handle, &format!("wall_timeout:{}", agent.meta.id));
+            let _ = self.api.namespaces().revert_worktree(
+                pod_dir,
+                &agent.spec.mount_branch,
+                &worker.status.main_head_rev,
+            );
+            obs.phase = AgentPhase::Failed;
+            obs.pid = None;
+            obs.error = Some(format!(
+                "wall_time quota exceeded ({}s)",
+                worker.spec.pod_quota.max_wall_secs
             ));
+        }
+        let turn_just_finished = !wall_timed_out
+            && !matches!(
+                obs.phase,
+                AgentPhase::Waiting | AgentPhase::Starting | AgentPhase::Active
+            )
+            && (delivered_seq > prev_delivered_seq
+                || matches!(
+                    agent.status.phase,
+                    AgentPhase::Starting | AgentPhase::Active
+                ));
         if obs.phase == AgentPhase::Unknown {
             let _ = self.api.namespaces().revert_worktree(
                 pod_dir,
@@ -555,6 +690,7 @@ impl PodController {
                 delivery_seq: max_seq,
                 phase: AgentPhase::Starting,
                 input_ref,
+                started_at_ms: Some(now_unix_ms()),
                 events_ref: None,
                 usage: Usage::default(),
                 summary: None,
@@ -751,6 +887,99 @@ fn missing_agent_input(wt_path: &Path, io_inputs: &[String]) -> Option<String> {
         .iter()
         .find(|rel| !wt_path.join(rel).exists())
         .map(|s| s.as_str().to_owned())
+}
+
+fn run_verifier_with_timeout(
+    script: &Path,
+    shared: &Path,
+    pod_dir: &Path,
+    vpath: &str,
+    timeout_secs: u64,
+) -> Result<Option<String>> {
+    use std::fs::{self, File};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let nonce = new_id("vfy");
+    let out_path = pod_dir.join(format!(".{nonce}.stdout"));
+    let err_path = pod_dir.join(format!(".{nonce}.stderr"));
+    let out_file = File::create(&out_path)?;
+    let err_file = match File::create(&err_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = fs::remove_file(&out_path);
+            return Err(Error::from(e));
+        }
+    };
+
+    let mut cmd = Command::new("python3");
+    cmd.arg(script)
+        .arg(shared)
+        .current_dir(shared)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = fs::remove_file(&out_path);
+            let _ = fs::remove_file(&err_path);
+            return Ok(Some(format!("failed to spawn verifier `{vpath}`: {e}")));
+        }
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    #[cfg(unix)]
+                    unsafe {
+                        let pgid = -(child.id() as i32);
+                        let _ = libc::kill(pgid, libc::SIGTERM);
+                        let _ = libc::kill(pgid, libc::SIGKILL);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&out_path);
+                let _ = fs::remove_file(&err_path);
+                return Err(Error::from(e));
+            }
+        }
+    };
+
+    let stdout_raw = fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr_raw = fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+
+    let Some(exit_status) = status else {
+        return Ok(Some(format!(
+            "verifier `{vpath}` timed out after {}s",
+            timeout_secs.max(1)
+        )));
+    };
+    if exit_status.success() {
+        Ok(None)
+    } else {
+        let err = stderr_raw.trim().to_owned();
+        let fallback = stdout_raw.trim().to_owned();
+        Ok(Some(if err.is_empty() { fallback } else { err }))
+    }
 }
 
 fn check_write_sandbox(

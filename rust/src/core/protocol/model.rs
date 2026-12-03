@@ -9,6 +9,10 @@ pub fn now_rfc3339() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
+pub fn now_unix_ms() -> u64 {
+    Utc::now().timestamp_millis().max(0) as u64
+}
+
 pub fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
 }

@@ -469,7 +469,9 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
         };
         #[cfg(unix)]
         unsafe {
-            let _ = libc::kill(-(child.id() as i32), libc::SIGTERM);
+            let pgid = -(child.id() as i32);
+            let _ = libc::kill(pgid, libc::SIGTERM);
+            let _ = libc::kill(pgid, libc::SIGKILL);
         }
         let _ = child.kill();
         let _ = child.wait();

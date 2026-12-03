@@ -49,6 +49,8 @@ pub enum AgentToolCall {
         summary: String,
         #[serde(default)]
         outputs: BTreeMap<String, ArtifactRef>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        output_files: BTreeMap<String, String>,
         #[serde(default)]
         seal_pod: bool,
     },
@@ -299,6 +301,7 @@ impl AgentToolGateway {
                 expected_main_rev,
                 summary,
                 outputs,
+                output_files,
                 seal_pod,
             } => PrimitiveIntent::Merge {
                 worker_id: worker_id.to_owned(),
@@ -308,6 +311,7 @@ impl AgentToolGateway {
                 expected_main_rev,
                 summary,
                 outputs,
+                output_files,
                 seal_pod,
             },
             AgentToolCall::Mention {
@@ -357,10 +361,11 @@ fn summarize_tool_call(call: &AgentToolCall) -> String {
             source_branch,
             seal_pod,
             outputs,
+            output_files,
             ..
         } => format!(
             "src={source_branch} seal={seal_pod} outputs={}",
-            outputs.len()
+            outputs.len() + output_files.len()
         ),
         AgentToolCall::Mention {
             target, summary, ..

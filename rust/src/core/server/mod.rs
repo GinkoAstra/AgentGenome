@@ -11,8 +11,12 @@ use crate::core::protocol::primitives::MemoryQuery;
 use crate::core::protocol::{Error, Result};
 use crate::core::scheduler::Scheduler;
 use crate::core::tools::{AgentToolCall, AgentToolGateway};
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::{
+    HeaderMap, StatusCode,
+    header::{AUTHORIZATION, CONTENT_TYPE},
+};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -43,6 +47,7 @@ pub struct CreateRunRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UploadArtifactRequest {
     pub media_type: String,
     pub content_base64: String,
@@ -187,6 +192,8 @@ async fn reconcile_active_runs(api: &Arc<CoreApi>, controller: &Arc<PodControlle
     .await;
 }
 
+const MAX_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
+
 pub fn build_router(state: ServerState, extra_routes: Option<Router>) -> Router {
     let core_routes = Router::new()
         .route("/healthz", get(healthz))
@@ -200,6 +207,7 @@ pub fn build_router(state: ServerState, extra_routes: Option<Router>) -> Router 
         .route("/v1/events", get(list_events))
         .route("/v1/memory", get(query_memory))
         .route("/v1/agent/tool", post(agent_tool))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(state);
     match extra_routes {
         Some(extra) => core_routes.merge(extra),
@@ -247,17 +255,49 @@ async fn healthz() -> impl IntoResponse {
 async fn upload_artifact(
     State(st): State<ServerState>,
     headers: HeaderMap,
-    Json(req): Json<UploadArtifactRequest>,
+    body: Bytes,
 ) -> Response {
     let actor = match auth_actor(&headers, &st.publisher_token) {
         Ok(a) => a,
         Err(e) => return into_resp::<ArtifactRef>(Err(e)),
     };
+    let explicit_media = headers
+        .get("x-artifact-media-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .trim()
+        .to_owned();
+    let is_json_envelope = explicit_media.is_none()
+        && content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/json");
     let res = tokio::task::spawn_blocking(move || {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&req.content_base64)
-            .map_err(|e| Error::invalid(format!("invalid base64: {e}")))?;
-        st.api.put_artifact(&actor, &bytes, &req.media_type)
+        if let Some(media) = explicit_media {
+            st.api.put_artifact(&actor, &body, &media)
+        } else if is_json_envelope {
+            let req: UploadArtifactRequest = serde_json::from_slice(&body)
+                .map_err(|e| Error::invalid(format!("invalid artifact upload JSON: {e}")))?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&req.content_base64)
+                .map_err(|e| Error::invalid(format!("invalid base64: {e}")))?;
+            st.api.put_artifact(&actor, &bytes, &req.media_type)
+        } else {
+            let media = if content_type.is_empty() {
+                "application/octet-stream"
+            } else {
+                content_type.as_str()
+            };
+            st.api.put_artifact(&actor, &body, media)
+        }
     })
     .await
     .map_err(|e| Error::internal(e.to_string()))

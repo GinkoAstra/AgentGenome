@@ -267,6 +267,8 @@ pub struct PendingMergeSpec {
     pub expected_main_rev: String,
     pub summary: String,
     pub outputs: BTreeMap<String, ArtifactRef>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub output_files: BTreeMap<String, String>,
     pub seal_pod: bool,
 }
 
@@ -382,6 +384,8 @@ pub struct TurnRecord {
     pub delivery_seq: u64,
     pub phase: AgentPhase,
     pub input_ref: ArtifactRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events_ref: Option<ArtifactRef>,
     #[serde(default)]

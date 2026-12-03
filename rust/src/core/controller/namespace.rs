@@ -96,7 +96,7 @@ impl GitNamespaceManager {
         pod_dir.join("shared")
     }
 
-    fn worktree_dir(pod_dir: &Path, branch: &str) -> PathBuf {
+    pub fn worktree_dir(pod_dir: &Path, branch: &str) -> PathBuf {
         if branch == "main" {
             Self::main_dir(pod_dir)
         } else {
@@ -319,6 +319,7 @@ impl NamespaceManager for GitNamespaceManager {
         }
         if source_branch == target_branch {
             return Ok(MergeOutcome::Merged {
+                prev_head_rev: pre_sync_dst,
                 new_head_rev: current_dst,
             });
         }
@@ -326,7 +327,10 @@ impl NamespaceManager for GitNamespaceManager {
             run_git(&dst_wt, &["merge", "--no-ff", "-m", message, source_branch])?;
         if ok {
             let new_head_rev = git_ok(&dst_wt, &["rev-parse", "HEAD"])?;
-            return Ok(MergeOutcome::Merged { new_head_rev });
+            return Ok(MergeOutcome::Merged {
+                prev_head_rev: pre_sync_dst,
+                new_head_rev,
+            });
         }
         let (_, unmerged, _) = run_git(&dst_wt, &["diff", "--name-only", "--diff-filter=U"])?;
         let (in_merge, _, _) = run_git(&dst_wt, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])?;
