@@ -1,0 +1,215 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 456" width="100%" role="img" aria-label="Animated /agentgenome Quickstart: Install once, type /agentgenome inside your AI CLI, preview at 0 tokens, approve human gate, and export SHA256-verified deliverables">
+  <defs>
+    <linearGradient id="frameBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090d16"/>
+      <stop offset="55%" stop-color="#0e1626"/>
+      <stop offset="100%" stop-color="#0b1320"/>
+    </linearGradient>
+    <linearGradient id="paneBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#111a2c"/>
+      <stop offset="100%" stop-color="#0b111e"/>
+    </linearGradient>
+    <linearGradient id="progGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="52%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <filter id="softGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="3.2" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="3" y="3" width="1194" height="450" rx="18" fill="url(#frameBg)" stroke="#23324d" stroke-width="1.5"/>
+
+  <!-- Top 4-Stage Choreography Strip -->
+  <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif">
+    <g opacity="1">
+      <animate attributeName="opacity" values="1;1;0.42;0.42;0.42;1" keyTimes="0;0.23;0.26;0.95;0.98;1" dur="12s" repeatCount="indefinite"/>
+      <rect x="32" y="18" width="262" height="28" rx="14" fill="#0c253d" stroke="#38bdf8" stroke-width="1.1"/>
+      <text x="163" y="36" text-anchor="middle" fill="#7dd3fc" font-size="11.5" font-weight="700">① INSTALL → TYPE /agentgenome</text>
+    </g>
+    <g opacity="0.45">
+      <animate attributeName="opacity" values="0.42;0.42;1;1;0.42;0.42" keyTimes="0;0.23;0.26;0.49;0.52;1" dur="12s" repeatCount="indefinite"/>
+      <rect x="310" y="18" width="272" height="28" rx="14" fill="#172042" stroke="#818cf8" stroke-width="1.1"/>
+      <text x="446" y="36" text-anchor="middle" fill="#a5b4fc" font-size="11.5" font-weight="700">② CREATE &amp; 0-TOKEN PREVIEW</text>
+    </g>
+    <g opacity="0.45">
+      <animate attributeName="opacity" values="0.42;0.42;1;1;0.42;0.42" keyTimes="0;0.49;0.52;0.74;0.77;1" dur="12s" repeatCount="indefinite"/>
+      <rect x="598" y="18" width="276" height="28" rx="14" fill="#332107" stroke="#f59e0b" stroke-width="1.1"/>
+      <text x="736" y="36" text-anchor="middle" fill="#fcd34d" font-size="11.5" font-weight="700">③ RUN IN CHAT &amp; ⏸ GATE</text>
+    </g>
+    <g opacity="1">
+      <animate attributeName="opacity" values="0.42;0.42;1;1;0.42" keyTimes="0;0.74;0.77;0.96;1" dur="12s" repeatCount="indefinite"/>
+      <rect x="890" y="18" width="278" height="28" rx="14" fill="#072d22" stroke="#10b981" stroke-width="1.1"/>
+      <text x="1029" y="36" text-anchor="middle" fill="#6ee7b7" font-size="11.5" font-weight="700">④ APPROVE &amp; REUSE ANYTIME</text>
+    </g>
+  </g>
+
+  <!-- Animated Progress Track -->
+  <rect x="32" y="54" width="1136" height="3.5" rx="1.75" fill="#18243a"/>
+  <rect x="32" y="54" width="1136" height="3.5" rx="1.75" fill="url(#progGrad)">
+    <animate attributeName="width" values="262;262;550;550;844;844;1136;1136" keyTimes="0;0.22;0.27;0.48;0.53;0.73;0.79;1" dur="12s" repeatCount="indefinite"/>
+  </rect>
+
+  <!-- ==================== LEFT PANE: YOUR AI CLI SESSION (/agentgenome) ==================== -->
+  <g transform="translate(32, 70)">
+    <rect width="548" height="362" rx="14" fill="url(#paneBg)" stroke="#263654" stroke-width="1.2"/>
+    <rect width="548" height="36" rx="14" fill="#141e33"/>
+    <rect y="20" width="548" height="16" fill="#141e33"/>
+    <line x1="0" y1="36" x2="548" y2="36" stroke="#24334f" stroke-width="1"/>
+    <circle cx="20" cy="18" r="5" fill="#fb7185"/>
+    <circle cx="36" cy="18" r="5" fill="#fbbf24"/>
+    <circle cx="52" cy="18" r="5" fill="#34d399"/>
+    <text x="284" y="22" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" font-weight="600">Inside Claude Code · Codex · Qoder · Pi</text>
+
+    <!-- Beat 1: Install once, then enter /agentgenome in your AI CLI -->
+    <g font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.8">
+      <text x="20" y="61" fill="#64748b">$ curl -fsSL .../AgentGenome/main/install.sh | sh  # once</text>
+      <rect x="18" y="72" width="136" height="24" rx="6" fill="#172554" stroke="#38bdf8" stroke-opacity="0.7"/>
+      <text x="28" y="88" fill="#7dd3fc" font-weight="700">&gt; /agentgenome</text>
+      <text x="20" y="114" fill="#38bdf8">✔ Local service auto-started · packages: [create-sop]</text>
+      <text x="20" y="132" fill="#7dd3fc">✔ Live Web UI → http://127.0.0.1:18731/trace/live</text>
+    </g>
+
+    <!-- Beat 2: Plain-language SOP creation & 0-token preview inside chat -->
+    <g opacity="1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.8">
+      <animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0;0.23;0.28;0.96;1" dur="12s" repeatCount="indefinite"/>
+      <line x1="20" y1="145" x2="528" y2="145" stroke="#1c2942" stroke-dasharray="3,3"/>
+      <text x="20" y="164" fill="#e2e8f0">&gt; Create a `release-guard` SOP: scan secrets, pause for</text>
+      <text x="20" y="182" fill="#e2e8f0">  my approval, then build a SHA256-verified archive.</text>
+      <text x="20" y="201" fill="#a5b4fc">✔ Saved `release-guard` (mutation_score=1.0, $0 draft ready)</text>
+    </g>
+
+    <!-- Beat 3: Run in chat & Pause at Human Gate -->
+    <g opacity="1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.8">
+      <animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0;0.49;0.54;0.96;1" dur="12s" repeatCount="indefinite"/>
+      <line x1="20" y1="214" x2="528" y2="214" stroke="#1c2942" stroke-dasharray="3,3"/>
+      <text x="20" y="233" fill="#e2e8f0">&gt; Run `release-guard` on ./manifest.json → ./dist</text>
+      <text x="20" y="252" fill="#34d399">✔ Stage 1 `audit_scope` passed verify_audit.py</text>
+      <rect x="18" y="261" width="512" height="24" rx="6" fill="#362207" stroke="#f59e0b" stroke-opacity="0.7"/>
+      <text x="28" y="277" fill="#fcd34d" font-weight="600">⏸ Paused in chat: Approve audited scope before packing?</text>
+    </g>
+
+    <!-- Beat 4: Reply Approve in chat & Reuse next session -->
+    <g opacity="1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.8">
+      <animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0;0.74;0.79;0.96;1" dur="12s" repeatCount="indefinite"/>
+      <text x="20" y="305" fill="#fcd34d" font-weight="700">&gt; Approve</text>
+      <text x="20" y="324" fill="#6ee7b7" font-weight="600">✔ Verified &amp; exported ./dist/release_bundle.tar.gz</text>
+      <text x="20" y="344" fill="#94a3b8"># Anytime later: `/agentgenome` → "Run release-guard on ..."</text>
+    </g>
+
+    <!-- Blinking Cursor -->
+    <rect x="520" y="332" width="7" height="14" fill="#38bdf8">
+      <animate attributeName="opacity" values="1;0;1" dur="1s" repeatCount="indefinite"/>
+    </rect>
+  </g>
+
+  <!-- ==================== RIGHT PANE: LIVE WEB TRACE (/trace/live) ==================== -->
+  <g transform="translate(596, 70)">
+    <rect width="572" height="362" rx="14" fill="url(#paneBg)" stroke="#263654" stroke-width="1.2"/>
+    <rect width="572" height="36" rx="14" fill="#141e33"/>
+    <rect y="20" width="572" height="16" fill="#141e33"/>
+    <line x1="0" y1="36" x2="572" y2="36" stroke="#24334f" stroke-width="1"/>
+    <rect x="16" y="8" width="356" height="20" rx="6" fill="#0b111e" stroke="#23324d"/>
+    <text x="28" y="22" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">http://127.0.0.1:18731/trace/live · release-guard</text>
+    <rect x="444" y="8" width="112" height="20" rx="10" fill="#092c22" stroke="#10b981" stroke-width="0.9"/>
+    <circle cx="458" cy="18" r="3.5" fill="#34d399">
+      <animate attributeName="opacity" values="1;0.25;1" dur="1.6s" repeatCount="indefinite"/>
+    </circle>
+    <text x="506" y="22" text-anchor="middle" fill="#6ee7b7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="10.5" font-weight="700">LIVE TRACE</text>
+
+    <text x="22" y="60" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="11" font-weight="700" letter-spacing="0.9">① WORKFLOW ARTIFACT DAG (LR FORWARD / BT PROVENANCE)</text>
+
+    <!-- Base DAG Skeleton -->
+    <line x1="108" y1="128" x2="146" y2="128" stroke="#334155" stroke-width="2"/>
+    <line x1="286" y1="128" x2="320" y2="128" stroke="#334155" stroke-width="2"/>
+    <line x1="378" y1="128" x2="412" y2="128" stroke="#334155" stroke-width="2"/>
+
+    <rect x="20" y="106" width="88" height="44" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <text x="64" y="125" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5" font-weight="600">manifest</text>
+    <text x="64" y="140" text-anchor="middle" fill="#64748b" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="9.5">SHA256 Input</text>
+
+    <rect x="146" y="92" width="140" height="72" rx="10" fill="#131d31" stroke="#334155" stroke-width="1.3"/>
+    <text x="216" y="115" text-anchor="middle" fill="#f1f5f9" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="12.5" font-weight="700">audit_scope</text>
+    <text x="216" y="133" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10">read-only · @main</text>
+    <text x="216" y="150" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5">verify_audit.py</text>
+
+    <rect x="320" y="104" width="58" height="48" rx="10" fill="#1c1917" stroke="#57534e" stroke-width="1.3"/>
+    <text x="349" y="125" text-anchor="middle" fill="#d6d3d1" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="12" font-weight="700">⏸</text>
+    <text x="349" y="141" text-anchor="middle" fill="#a8a29e" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="9.5" font-weight="600">GATE</text>
+
+    <rect x="412" y="92" width="140" height="72" rx="10" fill="#131d31" stroke="#334155" stroke-width="1.3"/>
+    <text x="482" y="115" text-anchor="middle" fill="#f1f5f9" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="12.5" font-weight="700">pack_bundle</text>
+    <text x="482" y="133" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10">isolated · @feat</text>
+    <text x="482" y="150" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5">verify_bundle.py</text>
+
+    <!-- OVERLAY A: 0-Token Draft Mode (Beats 1 & 2) -->
+    <g opacity="0">
+      <animate attributeName="opacity" values="1;1;0;0;1" keyTimes="0;0.48;0.53;0.97;1" dur="12s" repeatCount="indefinite"/>
+      <rect x="146" y="92" width="140" height="72" rx="10" fill="none" stroke="#38bdf8" stroke-width="1.8" stroke-dasharray="5,4"/>
+      <rect x="320" y="104" width="58" height="48" rx="10" fill="none" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="4,3"/>
+      <rect x="412" y="92" width="140" height="72" rx="10" fill="none" stroke="#38bdf8" stroke-width="1.8" stroke-dasharray="5,4"/>
+      <rect x="172" y="68" width="228" height="18" rx="9" fill="#082f49" stroke="#38bdf8" stroke-width="0.9"/>
+      <text x="286" y="80" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="700">DRAFT PREVIEW · 0 TOKENS SPENT</text>
+    </g>
+
+    <!-- OVERLAY B: Stage 1 Verified (Beats 3 & 4) -->
+    <g opacity="1">
+      <animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0;0.49;0.54;0.96;1" dur="12s" repeatCount="indefinite"/>
+      <line x1="108" y1="128" x2="146" y2="128" stroke="#10b981" stroke-width="2.2"/>
+      <line x1="286" y1="128" x2="320" y2="128" stroke="#10b981" stroke-width="2.2"/>
+      <rect x="146" y="92" width="140" height="72" rx="10" fill="#07291f" stroke="#10b981" stroke-width="1.8"/>
+      <text x="216" y="115" text-anchor="middle" fill="#ecfdf5" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="12.5" font-weight="700">✔ audit_scope</text>
+      <text x="216" y="133" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10">sandbox clean</text>
+      <text x="216" y="150" text-anchor="middle" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5">verify_audit: 0</text>
+    </g>
+
+    <!-- OVERLAY C: Human Gate Pulsing Amber (Beat 3) -->
+    <g opacity="0" filter="url(#softGlow)">
+      <animate attributeName="opacity" values="0;0;1;0.55;1;0;0" keyTimes="0;0.51;0.56;0.64;0.73;0.78;1" dur="12s" repeatCount="indefinite"/>
+      <rect x="320" y="104" width="58" height="48" rx="10" fill="#452706" stroke="#fbbf24" stroke-width="2"/>
+      <text x="349" y="125" text-anchor="middle" fill="#fef08a" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="12" font-weight="700">⏸</text>
+      <text x="349" y="141" text-anchor="middle" fill="#fcd34d" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="9.5" font-weight="700">HOLD</text>
+    </g>
+
+    <!-- OVERLAY D: Gate Approved + Stage 2 Sealed (Beat 4) -->
+    <g opacity="1">
+      <animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0;0.75;0.80;0.96;1" dur="12s" repeatCount="indefinite"/>
+      <rect x="320" y="104" width="58" height="48" rx="10" fill="#07291f" stroke="#10b981" stroke-width="1.6"/>
+      <text x="349" y="126" text-anchor="middle" fill="#34d399" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="12" font-weight="700">✔</text>
+      <text x="349" y="141" text-anchor="middle" fill="#6ee7b7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="9" font-weight="700">OK</text>
+      <line x1="378" y1="128" x2="412" y2="128" stroke="#10b981" stroke-width="2.2"/>
+      <rect x="412" y="92" width="140" height="72" rx="10" fill="#07291f" stroke="#10b981" stroke-width="1.8"/>
+      <text x="482" y="115" text-anchor="middle" fill="#ecfdf5" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="12.5" font-weight="700">✔ pack_bundle</text>
+      <text x="482" y="133" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10">merged → main</text>
+      <text x="482" y="150" text-anchor="middle" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5">post-verify SHA256</text>
+    </g>
+
+    <!-- Zone 3 Inspector Card -->
+    <rect x="20" y="182" width="532" height="160" rx="10" fill="#0d1424" stroke="#22314d" stroke-width="1.1"/>
+    <text x="36" y="204" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="11" font-weight="700" letter-spacing="0.8">③ CENTRALIZED TURN &amp; AUDIT INSPECTOR (100% API-SERVER RECORDED)</text>
+    <line x1="36" y1="213" x2="536" y2="213" stroke="#1c2942"/>
+
+    <g font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.1">
+      <text x="36" y="234" fill="#7dd3fc">Turn #1 input_ref :</text>
+      <text x="176" y="234" fill="#cbd5e1">sha256:4a81c0…b91e (exact prompt frozen pre-run)</text>
+
+      <text x="36" y="256" fill="#a5b4fc">MCP Tool Audit    :</text>
+      <text x="176" y="256" fill="#cbd5e1">diff() · merge(seal_pod=true) → agent_tool_called</text>
+
+      <text x="36" y="278" fill="#fcd34d">Sandbox &amp; Quota   :</text>
+      <text x="176" y="278" fill="#cbd5e1">write_paths=["out/**"] · wall_timeout=120s enforced</text>
+
+      <g opacity="1">
+        <animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0;0.75;0.80;0.96;1" dur="12s" repeatCount="indefinite"/>
+        <rect x="34" y="293" width="504" height="34" rx="7" fill="#06281e" stroke="#10b981" stroke-width="1"/>
+        <text x="48" y="314" fill="#6ee7b7" font-weight="600">✔ Sealed Post-Verify: release_bundle.tar.gz (sha256:9f4c…e821)</text>
+      </g>
+    </g>
+  </g>
+</svg>
