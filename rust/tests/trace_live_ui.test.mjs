@@ -133,7 +133,7 @@ const sampleMetrics = {
       failure_reason: null,
       memories: [{ tag: "mention", summary: "ready for review on feat-coder", branch: "feat-coder" }],
       agents: [
-        { agent_id: "a2", name: "coder", role: "author", backend: "pi", mount_branch: "feat-coder", phase: "idle", instructions: "Slice vegetables cleanly on feat-coder", inbox_pending: 0, delivered_seq: 1, usage: {}, last_summary: "sliced", last_error: null },
+        { agent_id: "a2", name: "coder", role: "author", backend: "pi", mount_branch: "feat-coder", phase: "idle", instructions: "Slice vegetables cleanly on feat-coder", inbox_pending: 0, delivered_seq: 1, usage: {}, turns: [{ seq: 1, phase: "idle", input_size: 96, input_preview: "# Pod Goal\nslice greens\n", events_size: 64, events_preview: "{\"type\":\"turn_completed\"}\n", usage: { tokens: 120, tool_calls: 1 } }], last_summary: "sliced", last_error: null },
         { agent_id: "a3", name: "checker", role: "reviewer", backend: "qoder", mount_branch: "main", phase: "active", instructions: "Audit diff and merge into main", inbox_pending: 1, delivered_seq: 1, usage: {}, last_summary: null, last_error: null },
       ],
     },
@@ -207,6 +207,9 @@ test("3-layer SVG Artifact DAG -> Worker Tree/DAG -> Multi-Agent Containers rend
   assert.match(detailWorker, /class="dag-card run"/);
   assert.match(detailWorker, /class="dag-card done"/);
   assert.match(detailWorker, /Slice vegetables cleanly on feat-coder/);
+  assert.match(detailWorker, /TURN RECORDS/);
+  assert.match(detailWorker, /第 1 轮输入提示词/);
+  assert.match(detailWorker, /第 1 轮工具与回复事件流/);
   assert.match(detailWorker, /feat-coder/);
   assert.match(detailWorker, /Git 冲突/);
   assert.match(detailWorker, /ready for review on feat-coder/);

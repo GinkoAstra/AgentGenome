@@ -47,6 +47,12 @@ pub struct ContainerHandle {
 pub struct TurnInput {
     pub delivery_seq: u64,
     pub messages: Vec<MailEnvelope>,
+    /// Exact prompt text already frozen into `CoreApi` `ArtifactStore` (`TurnRecord.input_ref`).
+    #[serde(default)]
+    pub rendered_prompt: String,
+    /// Authoritative session handle from `AgentStatus.session_ref` in `CoreApi`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +70,9 @@ pub struct ContainerObservation {
     pub usage: Usage,
     pub summary: Option<String>,
     pub produced_artifacts: Vec<ArtifactRef>,
+    /// Normalized JSONL `AgentEvent` lines produced during the current turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_jsonl: Option<String>,
     pub error: Option<String>,
 }
 

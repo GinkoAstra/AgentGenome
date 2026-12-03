@@ -765,6 +765,30 @@ export function detailHTML(M, selTarget, tick) {
       '</summary><pre class="hs-code">' + esc(ag.instructions.trim()) + "</pre></details>";
   });
 
+  const allTurns = [];
+  (w.agents || []).forEach((ag) => {
+    (ag.turns || []).forEach((tr) => allTurns.push({ ag, tr }));
+  });
+  if (allTurns.length) {
+    h += '<div class="hs-sec2">TURN RECORDS · 逐轮输入提示词与工具事件流（中央存储）</div>';
+    allTurns.forEach(({ ag, tr }) => {
+      const agTitle = disp(ag.alias, ag.name);
+      const tokTxt = tr.usage && tr.usage.tokens != null ? " · tokens=" + tr.usage.tokens : "";
+      const tcTxt = tr.usage && tr.usage.tool_calls != null ? " · tools=" + tr.usage.tool_calls : "";
+      const note = tr.error ? " · ✖ " + tr.error : (tr.summary ? " · " + tr.summary : "");
+      if (tr.input_preview) {
+        h += '<details class="hs-code-fold"><summary>' +
+          esc(agTitle + " · 第 " + tr.seq + " 轮输入提示词 [" + tr.phase + "] (" + tr.input_size + " B)" + tokTxt + tcTxt + note) +
+          '</summary><pre class="hs-code">' + esc(tr.input_preview) + "</pre></details>";
+      }
+      if (tr.events_preview) {
+        h += '<details class="hs-code-fold"><summary>' +
+          esc(agTitle + " · 第 " + tr.seq + " 轮工具与回复事件流 (" + (tr.events_size || 0) + " B)") +
+          '</summary><pre class="hs-code">' + esc(tr.events_preview) + "</pre></details>";
+      }
+    });
+  }
+
   h += '<div class="hs-sec2">QUOTA &amp; COST · 守恒预算与真实消耗</div><div class="hs-kv">' +
     "<span>耗时</span><span>" + fmtDur(w.duration_s) + "</span>" +
     "<span>Tokens</span><span>" + fmtNum(w.usage.tokens) + " / " + w.quota.max_tokens + "</span>" +

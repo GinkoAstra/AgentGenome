@@ -16,11 +16,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
-struct ManagedSlot {
+/// Ephemeral single-turn OS process slot.
+/// Authoritative session handles, delivered sequence numbers, prompts, and turn histories
+/// live exclusively in `CoreApi` (`AgentStatus`); this slot tracks ONLY the active OS child process.
+struct ProcessSlot {
     spec: ContainerStartSpec,
-    session_ref: Option<String>,
-    delivered_seq: u64,
-    events_log: PathBuf,
+    active_seq: u64,
+    turn_stdout: PathBuf,
     child: Option<Child>,
     stopped_by_user: bool,
     exit_failed: Option<String>,
@@ -29,7 +31,7 @@ struct ManagedSlot {
 pub struct SharedAgentRuntime<D: VendorDriver> {
     state_root: PathBuf,
     driver: D,
-    slots: Mutex<BTreeMap<String, ManagedSlot>>,
+    slots: Mutex<BTreeMap<String, ProcessSlot>>,
 }
 
 impl<D: VendorDriver> SharedAgentRuntime<D> {
@@ -43,7 +45,7 @@ impl<D: VendorDriver> SharedAgentRuntime<D> {
         })
     }
 
-    fn lock_slots(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, ManagedSlot>> {
+    fn lock_slots(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, ProcessSlot>> {
         self.slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -287,6 +289,18 @@ pub fn fold_events(
     } else {
         AgentPhase::Idle
     };
+    let events_jsonl = if events.is_empty() {
+        None
+    } else {
+        let mut buf = String::new();
+        for ev in events {
+            if let Ok(line) = serde_json::to_string(ev) {
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+        }
+        Some(buf)
+    };
     (
         ContainerObservation {
             phase,
@@ -295,6 +309,7 @@ pub fn fold_events(
             usage: st.usage,
             summary: st.summary,
             produced_artifacts: Vec::new(),
+            events_jsonl,
             error: st.error,
         },
         st.logs,
@@ -312,16 +327,15 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
 
     fn start(&self, spec: &ContainerStartSpec) -> Result<ContainerHandle> {
         let mut slots = self.lock_slots();
-        let log_path = self
+        let stdout_path = self
             .state_root
-            .join(format!("{}.events.jsonl", Self::slug(&spec.agent_id)));
+            .join(format!("{}.turn.stdout", Self::slug(&spec.agent_id)));
         let entry = slots
             .entry(spec.agent_id.as_str().to_owned())
-            .or_insert_with(|| ManagedSlot {
+            .or_insert_with(|| ProcessSlot {
                 spec: spec.clone(),
-                session_ref: None,
-                delivered_seq: 0,
-                events_log: log_path,
+                active_seq: 0,
+                turn_stdout: stdout_path,
                 child: None,
                 stopped_by_user: false,
                 exit_failed: None,
@@ -333,7 +347,7 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
             agent_id: spec.agent_id.as_str().to_owned(),
             backend_ref: self.driver.name().to_owned(),
             worktree_path: spec.worktree_path.as_str().to_owned(),
-            session_ref: entry.session_ref.as_deref().map(str::to_owned),
+            session_ref: None,
             pid,
         })
     }
@@ -343,7 +357,7 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
         let slot = slots
             .get_mut(&handle.agent_id)
             .ok_or_else(|| Error::not_found(&handle.agent_id))?;
-        if input.delivery_seq <= slot.delivered_seq {
+        if input.delivery_seq == slot.active_seq && slot.active_seq > 0 {
             return Ok(DeliveryReceipt {
                 delivery_seq: input.delivery_seq,
                 accepted: true,
@@ -359,13 +373,17 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
         let launch = self.driver.build_launch(
             &slot.spec,
             input,
-            slot.session_ref.as_deref(),
+            input.session_ref.as_deref(),
             tool_mount.as_ref(),
         )?;
-        let log_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&slot.events_log)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let log_file = opts.open(&slot.turn_stdout)?;
         let mut cmd = Command::new(&launch.program);
         cmd.current_dir(&slot.spec.worktree_path)
             .args(&launch.args)
@@ -385,7 +403,7 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
             let _ = stdin.write_all(launch.stdin_payload.as_bytes());
         }
         slot.child = Some(child);
-        slot.delivered_seq = input.delivery_seq;
+        slot.active_seq = input.delivery_seq;
         slot.exit_failed = None;
         Ok(DeliveryReceipt {
             delivery_seq: input.delivery_seq,
@@ -415,9 +433,9 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
                 }
             }
         }
-        let events = self.read_events(&slot.events_log);
-        let fallback = slot.session_ref.as_deref().map(str::to_owned);
-        let (obs, _) = fold_events(
+        let events = self.read_events(&slot.turn_stdout);
+        let fallback = handle.session_ref.as_deref().map(str::to_owned);
+        let (mut obs, _) = fold_events(
             &events,
             alive,
             slot.stopped_by_user,
@@ -425,8 +443,8 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
             pid,
             fallback,
         );
-        if let Some(s) = obs.session_ref.as_deref() {
-            slot.session_ref = Some(s.to_owned());
+        if !alive && slot.active_seq > 0 && obs.phase == AgentPhase::Waiting {
+            obs.phase = AgentPhase::Idle;
         }
         Ok(obs)
     }
@@ -437,7 +455,12 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
             .get_mut(&handle.agent_id)
             .ok_or_else(|| Error::not_found(&handle.agent_id))?;
         slot.stopped_by_user = true;
+        let mcp_file = self
+            .state_root
+            .join(format!("{}.mcp.json", Self::slug(&handle.agent_id)));
+        let _ = fs::remove_file(&mcp_file);
         let Some(mut child) = slot.child.take() else {
+            let _ = fs::remove_file(&slot.turn_stdout);
             return Ok(StopReceipt {
                 request_id: request_id.to_owned(),
                 accepted: true,
@@ -450,6 +473,7 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
         }
         let _ = child.kill();
         let _ = child.wait();
+        let _ = fs::remove_file(&slot.turn_stdout);
         Ok(StopReceipt {
             request_id: request_id.to_owned(),
             accepted: true,
@@ -471,13 +495,13 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
         let slot = slots
             .get(&handle.agent_id)
             .ok_or_else(|| Error::not_found(&handle.agent_id))?;
-        let raw = fs::read(&slot.events_log).unwrap_or_default();
+        let raw = fs::read(&slot.turn_stdout).unwrap_or_default();
         let digest = format!("sha256:{:x}", Sha256::digest(&raw));
-        let cp_path = slot.events_log.with_extension("checkpoint.jsonl");
+        let cp_path = slot.turn_stdout.with_extension("checkpoint.jsonl");
         fs::write(&cp_path, &raw)?;
         Ok(CheckpointMeta {
             digest,
-            session_ref: slot.session_ref.as_deref().unwrap_or_default().to_owned(),
+            session_ref: handle.session_ref.as_deref().unwrap_or_default().to_owned(),
             path: cp_path.to_string_lossy().to_string(),
         })
     }
@@ -493,14 +517,14 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
                 format!("runtime `{}` does not support restore", self.driver.name()),
             ));
         }
-        let handle = self.start(spec)?;
+        let mut handle = self.start(spec)?;
         let mut slots = self.lock_slots();
         if let Some(slot) = slots.get_mut(&spec.agent_id) {
             let bytes = fs::read(&checkpoint.path)?;
-            fs::write(&slot.events_log, bytes)?;
-            if !checkpoint.session_ref.is_empty() {
-                slot.session_ref = Some(checkpoint.session_ref.as_str().to_owned());
-            }
+            fs::write(&slot.turn_stdout, bytes)?;
+        }
+        if !checkpoint.session_ref.is_empty() {
+            handle.session_ref = Some(checkpoint.session_ref.as_str().to_owned());
         }
         Ok(handle)
     }
@@ -510,7 +534,7 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
         let slot = slots
             .get(agent_id)
             .ok_or_else(|| Error::not_found(agent_id))?;
-        let events = self.read_events(&slot.events_log);
+        let events = self.read_events(&slot.turn_stdout);
         let (_, mut all_logs) = fold_events(&events, false, slot.stopped_by_user, None, None, None);
         let total = all_logs.len();
         let start = (offset as usize).min(total);

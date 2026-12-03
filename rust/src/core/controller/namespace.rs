@@ -116,6 +116,7 @@ fn run_git_env(
         .env("GIT_AUTHOR_EMAIL", "pod@agentgenome.local")
         .env("GIT_COMMITTER_NAME", "AgentGenome")
         .env("GIT_COMMITTER_EMAIL", "pod@agentgenome.local")
+        .args(["-c", "core.quotepath=false"])
         .args(args);
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -131,6 +132,7 @@ fn run_git_env(
 fn run_git_raw(cwd: &Path, args: &[&str]) -> Result<(bool, String, String)> {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd)
+        .args(["-c", "core.quotepath=false"])
         .args(args)
         .env("GIT_AUTHOR_NAME", "AgentGenome")
         .env("GIT_AUTHOR_EMAIL", "pod@agentgenome.local")

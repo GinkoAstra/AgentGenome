@@ -9,43 +9,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-fn build_prompt_payload(
-    spec: &ContainerStartSpec,
-    input: &TurnInput,
-    cli_tool_fallback: Option<&ToolMcpMount>,
-) -> String {
-    let b = &spec.bootstrap;
-    let mut buf = format!(
-        "# Pod Goal\n{}\n\n# Sandbox & IO Contract\nbranch={} peers={:?}\nwrite_paths={:?}\nio.inputs={:?}\nio.outputs={:?}\nis_merger={} stage_required_outputs_across_pods={:?}\ngranted_primitives={:?}\n",
-        b.worker_goal,
-        b.mount_branch,
-        b.pod_peers,
-        b.write_paths,
-        b.io_inputs,
-        b.io_outputs,
-        b.is_merger,
-        b.node_required_outputs,
-        spec.granted_tools,
-    );
-    if let Some(tm) = cli_tool_fallback {
-        buf.push_str(&format!(
-            "\n# Pod Primitives CLI Bridge\nInvoke granted Pod primitives via: `{}` agent-tool <tool_name> '<json_args>'\n",
-            tm.executable.display()
-        ));
-    }
-    buf.push_str(&format!(
-        "\n# Agent Instructions\n{}\n\n# Incoming Mail\n",
-        spec.instructions
-    ));
-    for msg in &input.messages {
-        buf.push_str(&format!(
-            "- [seq={}] from @{}: {}\n",
-            msg.seq, msg.from, msg.summary
-        ));
-    }
-    buf
-}
-
 fn common_env(spec: &ContainerStartSpec) -> BTreeMap<String, String> {
     let mut env = BTreeMap::from([
         ("AGENTGENOME_RUN_ID".into(), spec.run_id.as_str().to_owned()),
@@ -109,7 +72,7 @@ impl VendorDriver for PiDriver {
         spec: &ContainerStartSpec,
         input: &TurnInput,
         session_ref: Option<&str>,
-        tool_mount: Option<&ToolMcpMount>,
+        _tool_mount: Option<&ToolMcpMount>,
     ) -> Result<DriverLaunch> {
         let mut args = vec![
             "--print".into(),
@@ -141,7 +104,7 @@ impl VendorDriver for PiDriver {
             program: PathBuf::from(&self.executable),
             args,
             env: common_env(spec),
-            stdin_payload: build_prompt_payload(spec, input, tool_mount),
+            stdin_payload: input.rendered_prompt.clone(),
         })
     }
 
@@ -254,16 +217,19 @@ impl VendorDriver for CliDriver {
         session_ref: Option<&str>,
         tool_mount: Option<&ToolMcpMount>,
     ) -> Result<DriverLaunch> {
-        let mut args = build_cli_args(self.vendor, session_ref, &spec.host_tools, tool_mount);
-        if let Some(m) = spec.model.as_deref().or(self.model.as_deref()) {
-            args.push("-m".into());
-            args.push(m.to_owned());
-        }
+        let model = spec.model.as_deref().or(self.model.as_deref());
+        let args = build_cli_args(
+            self.vendor,
+            session_ref,
+            model,
+            &spec.host_tools,
+            tool_mount,
+        );
         Ok(DriverLaunch {
             program: PathBuf::from(&self.executable),
             args,
             env: common_env(spec),
-            stdin_payload: build_prompt_payload(spec, input, None),
+            stdin_payload: input.rendered_prompt.clone(),
         })
     }
 
@@ -439,6 +405,7 @@ fn extract_usage_tokens(v: &Value) -> Option<u64> {
 fn build_cli_args(
     vendor: CliVendor,
     session_ref: Option<&str>,
+    model: Option<&str>,
     host_tools: &[String],
     tool_mount: Option<&ToolMcpMount>,
 ) -> Vec<String> {
@@ -462,6 +429,12 @@ fn build_cli_args(
             if let Some(s) = session_ref {
                 a.push("resume".into());
                 a.push(s.to_owned());
+            }
+            a.push("--dangerously-bypass-approvals-and-sandbox".into());
+            a.push("--skip-git-repo-check".into());
+            if let Some(m) = model {
+                a.push("-m".into());
+                a.push(m.to_owned());
             }
             a.push("--json".into());
             a.push("-".into());
@@ -495,6 +468,10 @@ fn build_cli_args(
                 a.push("--allowed-tools".into());
                 a.push(format!("mcp__{}__*", tm.server_name));
             }
+            if let Some(m) = model {
+                a.push("-m".into());
+                a.push(m.to_owned());
+            }
             a
         }
         CliVendor::Claude => {
@@ -519,6 +496,10 @@ fn build_cli_args(
                 a.push(tm.mcp_config_file.display().to_string());
                 a.push("--allowedTools".into());
                 a.push(format!("mcp__{}__*", tm.server_name));
+            }
+            if let Some(m) = model {
+                a.push("-m".into());
+                a.push(m.to_owned());
             }
             a
         }

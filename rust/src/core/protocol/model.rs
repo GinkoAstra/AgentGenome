@@ -245,7 +245,9 @@ pub struct PermissionSet {
 
 impl PermissionSet {
     pub fn is_subset_of(&self, parent: &Self) -> bool {
-        self.allowed_tools.is_subset(&parent.allowed_tools)
+        let tools_ok = parent.allowed_tools.contains("*")
+            || self.allowed_tools.is_subset(&parent.allowed_tools);
+        tools_ok
             && (!self.allow_shell || parent.allow_shell)
             && (!self.allow_expand || parent.allow_expand)
             && (!self.allow_merge || parent.allow_merge)

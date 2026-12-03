@@ -39,6 +39,7 @@ use tempfile::TempDir;
 struct MockRuntimeState {
     started: BTreeMap<String, ContainerStartSpec>,
     delivered: BTreeMap<String, u64>,
+    prompts: BTreeMap<String, Vec<String>>,
     stopped: BTreeSet<String>,
     busy_agents: BTreeSet<String>,
     active_agents: BTreeSet<String>,
@@ -65,11 +66,9 @@ impl AgentRuntime for MockRuntime {
     }
 
     fn start(&self, spec: &ContainerStartSpec) -> Result<ContainerHandle> {
-        self.inner
-            .lock()
-            .unwrap()
-            .started
-            .insert(spec.agent_id.clone(), spec.clone());
+        let mut st = self.inner.lock().unwrap();
+        st.stopped.remove(&spec.agent_id);
+        st.started.insert(spec.agent_id.clone(), spec.clone());
         Ok(ContainerHandle {
             agent_id: spec.agent_id.clone(),
             backend_ref: "mock".into(),
@@ -86,6 +85,10 @@ impl AgentRuntime for MockRuntime {
         }
         st.delivered
             .insert(handle.agent_id.clone(), input.delivery_seq);
+        st.prompts
+            .entry(handle.agent_id.clone())
+            .or_default()
+            .push(input.rendered_prompt.clone());
         Ok(DeliveryReceipt {
             delivery_seq: input.delivery_seq,
             accepted: true,
@@ -104,9 +107,17 @@ impl AgentRuntime for MockRuntime {
         } else {
             AgentPhase::Waiting
         };
+        let events_jsonl = if phase == AgentPhase::Idle {
+            Some("{\"type\":\"turn_completed\",\"summary\":\"mock turn idle\"}\n".into())
+        } else {
+            None
+        };
         Ok(ContainerObservation {
             phase,
-            session_ref: handle.session_ref.clone(),
+            session_ref: handle
+                .session_ref
+                .clone()
+                .or_else(|| Some(format!("sess:{}", handle.agent_id))),
             pid: None,
             usage: Usage {
                 provider_calls: Some(1),
@@ -115,6 +126,7 @@ impl AgentRuntime for MockRuntime {
             },
             summary: Some("mock turn idle".into()),
             produced_artifacts: Vec::new(),
+            events_jsonl,
             error: None,
         })
     }
@@ -1864,6 +1876,8 @@ async fn agent_mcp_scoped_primitives_materializer_and_bidirectional_cli_ir() {
     let turn_in = TurnInput {
         delivery_seq: 1,
         messages: Vec::new(),
+        rendered_prompt: "# Frozen Prompt\nship\n".into(),
+        session_ref: Some("thr-1".into()),
     };
 
     let qoder = CliDriver {
@@ -1907,6 +1921,14 @@ async fn agent_mcp_scoped_primitives_materializer_and_bidirectional_cli_ir() {
         a == r#"mcp_servers.agentgenome_pod.env.AGENTGENOME_ENDPOINT="http://127.0.0.1:18731""#
     }));
     assert!(c_launch.args.contains(&"resume".to_string()));
+    assert!(
+        c_launch
+            .args
+            .contains(&"--dangerously-bypass-approvals-and-sandbox".to_string())
+    );
+    assert!(c_launch.args.contains(&"--skip-git-repo-check".to_string()));
+    assert_eq!(c_launch.args.last().map(String::as_str), Some("-"));
+    assert_eq!(c_launch.stdin_payload, "# Frozen Prompt\nship\n");
 
     let mut parsed = Vec::new();
     for line in [
@@ -2483,6 +2505,319 @@ Write `out/release_bundle.txt` and seal with `merge`.
         fs::read_to_string(out_dir.join("release_bundle")).unwrap(),
         "bundle-v1:sha256-ok\n"
     );
+
+    sys.server.shutdown();
+}
+
+#[tokio::test]
+async fn stateless_adapter_centralized_turn_records_tool_audit_and_simple_expand_e2e() {
+    use agentgenome::cli::agent_mcp::{AgentPodEnv, handle_agent_rpc};
+    use agentgenome::core::controller::LocalWorktreeMaterializer;
+    use serde_json::json;
+
+    let tmp = TempDir::new().unwrap();
+    let mock = Arc::new(MockRuntime::default());
+    let mut extra: BTreeMap<String, Arc<dyn AgentRuntime>> = BTreeMap::new();
+    extra.insert("mock".into(), Arc::clone(&mock) as Arc<dyn AgentRuntime>);
+    let sys = launch_system(BootstrapConfig {
+        data_dir: tmp.path().join("srv"),
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        publisher_token: "pub-tok".into(),
+        extra_runtimes: extra,
+    })
+    .await
+    .unwrap();
+    let client = CoreClient::new(&sys.server.endpoint, "pub-tok", Duration::from_secs(5)).unwrap();
+
+    // Root worker allows UTF-8 Chinese path `out/中文报告.md` + `out/sub/**` + `expand`, `diff`, `query_memory`, `merge`, `put_artifact`
+    let mut root_tpl = single_agent_worker("lead", &[], small_quota());
+    root_tpl.agents[0].mount_branch = "feat-lead".into();
+    root_tpl.agents[0].write_paths = vec!["out/中文报告.md".into(), "out/sub/**".into()];
+    root_tpl.agents[0].granted_tools = vec![
+        "diff".into(),
+        "query_memory".into(),
+        "expand".into(),
+        "merge".into(),
+        "put_artifact".into(),
+    ];
+
+    let graph = GraphDefinition {
+        name: "central-state-e2e".into(),
+        alias: None,
+        description: String::new(),
+        quota: Quota::default(),
+        max_parallel_pods: 4,
+        output_bindings: BTreeMap::new(),
+        nodes: vec![NodeDefinition {
+            name: "solve".into(),
+            alias: None,
+            dependencies: Vec::new(),
+            inputs: BTreeMap::new(),
+            contract: StepContract {
+                required_outputs: BTreeSet::from(["report".into()]),
+                description: "centralized TurnRecord + UTF-8 path + simple expand".into(),
+                verifier: None,
+            },
+            start_gate: None,
+            workers: vec![root_tpl],
+            join_rule: JoinRule::All,
+        }],
+    };
+
+    // Keep `lead` Active initially so we prove Spec-First `input_ref` is ALREADY in `CoreApi` mid-turn!
+    let placeholder_run = client
+        .create_draft_run(graph, BTreeMap::new(), "central-e2e-1")
+        .await
+        .unwrap();
+    let rid = placeholder_run.meta.id.clone();
+    let wid = format!("{rid}:solve:lead");
+    let aid = format!("{wid}:main");
+    mock.inner.lock().unwrap().active_agents.insert(aid.clone());
+
+    client
+        .set_run_desired(
+            &rid,
+            agentgenome::core::protocol::entities::DesiredRunState::Running,
+            placeholder_run.meta.revision,
+        )
+        .await
+        .unwrap();
+    wait_until(|| {
+        sys.api
+            .get_agent(&aid)
+            .map(|a| a.status.phase == AgentPhase::Active)
+            .unwrap_or(false)
+    })
+    .await;
+
+    // 1. Mid-turn (`Active`): `TurnRecord` #1 with `input_ref` is ALREADY persisted in `api-server`
+    //    and matches the exact `stdin` bytes delivered to `MockRuntime`!
+    let mid_agent = sys.api.get_agent(&aid).unwrap();
+    assert_eq!(mid_agent.status.phase, AgentPhase::Active);
+    assert_eq!(mid_agent.status.turns.len(), 1);
+    let frozen_bytes = client
+        .get_artifact(&mid_agent.status.turns[0].input_ref)
+        .await
+        .unwrap();
+    let delivered_prompt = mock.inner.lock().unwrap().prompts[&aid][0].clone();
+    assert_eq!(String::from_utf8(frozen_bytes).unwrap(), delivered_prompt);
+
+    // 2. Write UTF-8 Chinese filename `out/中文报告.md` + invoke `diff`, `query_memory`, unauthorized `fork`,
+    //    and LLM-friendly `expand` via `agent-mcp`!
+    let lead_spec = mock.inner.lock().unwrap().started[&aid].clone();
+    let lead_wt = PathBuf::from(&lead_spec.worktree_path);
+    fs::create_dir_all(lead_wt.join("out")).unwrap();
+    fs::write(lead_wt.join("out/中文报告.md"), "# 实验结论\n通过\n").unwrap();
+
+    let lead_env = AgentPodEnv {
+        endpoint: lead_spec.tool_endpoint.unwrap(),
+        token: lead_spec.tool_token.unwrap(),
+        worktree: lead_wt.clone(),
+        mount_branch: "feat-lead".into(),
+        granted_tools: BTreeSet::from([
+            "diff".into(),
+            "query_memory".into(),
+            "expand".into(),
+            "merge".into(),
+            "put_artifact".into(),
+        ]),
+    };
+
+    let diff_resp = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "diff", "arguments": { "head_ref": "feat-lead" } }
+        }),
+        &lead_env,
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(diff_resp["result"]["isError"], false);
+    assert_eq!(
+        diff_resp["result"]["structuredContent"]["view"]["changed_files"],
+        json!(["out/中文报告.md"])
+    );
+
+    // Unauthorized `fork` (not in `lead`'s `granted_tools`) is rejected AND audited in `CoreApi` `events`!
+    let unauth_fork = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "fork", "arguments": { "branch_name": "rogue" } }
+        }),
+        &lead_env,
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(unauth_fork["result"]["isError"], true);
+
+    // `expand` attempting `write_paths` escape outside parent's sandbox is strictly rejected!
+    let escape_expand = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 119,
+            "method": "tools/call",
+            "params": {
+                "name": "expand",
+                "arguments": {
+                    "children": [
+                        { "id": "rogue_sub", "goal": "escape", "write_paths": ["rogue.txt"] }
+                    ]
+                }
+            }
+        }),
+        &lead_env,
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(escape_expand["result"]["isError"], true);
+
+    // Concise `expand` (`[{id, goal}]` without manual `WorkerTemplate` boilerplate!)
+    let expand_resp = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "expand",
+                "arguments": {
+                    "children": [
+                        { "id": "sub_a", "goal": "collect part A" },
+                        { "id": "sub_b", "goal": "collect part B" }
+                    ]
+                }
+            }
+        }),
+        &lead_env,
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(expand_resp["result"]["isError"], false, "{expand_resp}");
+
+    // Finish `lead`'s Turn 1 (`Active -> Idle`): UTF-8 sandbox passes, `events_ref` is stored in `CoreApi`,
+    // and `Scheduler` spawns `sub_a` + `sub_b`!
+    mock.inner.lock().unwrap().active_agents.remove(&aid);
+    let sub_a_aid = format!("{wid}:sub:sub_a:main");
+    let sub_b_aid = format!("{wid}:sub:sub_b:main");
+    wait_until(|| {
+        let st = mock.inner.lock().unwrap();
+        st.started.contains_key(&sub_a_aid) && st.started.contains_key(&sub_b_aid)
+    })
+    .await;
+
+    // Seal both expanded children inside inherited `out/sub/**` -> parent `lead` resumes on Turn 2 (`turns.len() == 2`!)
+    for (sub_aid, key) in [(&sub_a_aid, "part_a"), (&sub_b_aid, "part_b")] {
+        let s_spec = mock.inner.lock().unwrap().started[sub_aid].clone();
+        let s_wt = PathBuf::from(&s_spec.worktree_path);
+        let rel = format!("out/sub/{key}");
+        fs::create_dir_all(s_wt.join("out/sub")).unwrap();
+        fs::write(s_wt.join(&rel), b"ok\n").unwrap();
+        let s_merge = handle_agent_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "merge",
+                    "arguments": {
+                        "summary": "child done",
+                        "output_files": { key: rel },
+                        "seal_pod": true
+                    }
+                }
+            }),
+            &AgentPodEnv {
+                endpoint: s_spec.tool_endpoint.unwrap(),
+                token: s_spec.tool_token.unwrap(),
+                worktree: s_wt,
+                mount_branch: "main".into(),
+                granted_tools: BTreeSet::from(["merge".into(), "put_artifact".into()]),
+            },
+            &LocalWorktreeMaterializer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s_merge["result"]["isError"], false);
+    }
+
+    wait_until(|| {
+        sys.api
+            .get_agent(&aid)
+            .map(|a| a.status.turns.len() == 2 && a.status.phase == AgentPhase::Idle)
+            .unwrap_or(false)
+    })
+    .await;
+
+    // Verify multi-turn history (`Turn 1` + `Turn 2`), accumulated usage (`200` tokens), `Trace` previews, and full tool audit log!
+    let lead_after_join = sys.api.get_agent(&aid).unwrap();
+    assert_eq!(lead_after_join.status.turns.len(), 2);
+    assert!(lead_after_join.status.turns[0].events_ref.is_some());
+    assert!(lead_after_join.status.turns[1].events_ref.is_some());
+    assert_eq!(lead_after_join.status.usage.tokens, Some(200));
+
+    let live = sys.trace.live_metrics(&rid).unwrap();
+    let lead_row = live
+        .workers
+        .iter()
+        .find(|w| w.worker_id == wid)
+        .unwrap()
+        .agents
+        .iter()
+        .find(|a| a.agent_id == aid)
+        .unwrap();
+    assert_eq!(lead_row.turns.len(), 2);
+    assert!(lead_row.turns[0].input_preview.is_some());
+    assert!(lead_row.turns[0].events_preview.is_some());
+
+    let events = sys.api.watch_events(Some(&rid), 0, 500).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "agent_tool_called" && e.summary.starts_with("diff(")),
+        "expected read-only diff call in central events log"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "agent_tool_rejected" && e.summary.starts_with("fork(")),
+        "expected unauthorized fork attempt in central events log"
+    );
+
+    // Finally seal `lead` with the UTF-8 Chinese report -> Run `Succeeded`!
+    let final_merge = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {
+                "name": "merge",
+                "arguments": {
+                    "summary": "final report",
+                    "output_files": { "report": "out/中文报告.md" },
+                    "seal_pod": true
+                }
+            }
+        }),
+        &lead_env,
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(final_merge["result"]["isError"], false, "{final_merge}");
+    wait_until(|| {
+        sys.api
+            .get_run(&rid)
+            .map(|r| r.status.phase == RunPhase::Succeeded)
+            .unwrap_or(false)
+    })
+    .await;
 
     sys.server.shutdown();
 }

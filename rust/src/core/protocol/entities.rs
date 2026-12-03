@@ -378,6 +378,21 @@ pub struct AgentSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnRecord {
+    pub delivery_seq: u64,
+    pub phase: AgentPhase,
+    pub input_ref: ArtifactRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_ref: Option<ArtifactRef>,
+    #[serde(default)]
+    pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentStatus {
     pub phase: AgentPhase,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -388,6 +403,8 @@ pub struct AgentStatus {
     pub pid: Option<u32>,
     pub delivered_seq: u64,
     pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<TurnRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

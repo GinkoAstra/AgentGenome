@@ -119,6 +119,20 @@ pub struct LiveQuotaView {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct LiveTurnView {
+    pub seq: u64,
+    pub phase: String,
+    pub input_size: u64,
+    pub input_preview: Option<String>,
+    pub events_size: Option<u64>,
+    pub events_preview: Option<String>,
+    pub usage: Usage,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LiveAgentRow {
     pub agent_id: String,
     pub name: String,
@@ -137,6 +151,7 @@ pub struct LiveAgentRow {
     pub inbox_pending: usize,
     pub delivered_seq: u64,
     pub usage: Usage,
+    pub turns: Vec<LiveTurnView>,
     pub last_summary: Option<String>,
     pub last_error: Option<String>,
 }
@@ -525,7 +540,10 @@ fn project_worker(
         outputs: map_keys(&w.status.outputs),
         failure_reason: w.status.failure_reason.as_deref().map(str::to_owned),
         memories: w_mems,
-        agents: agents.iter().map(project_agent).collect(),
+        agents: agents
+            .iter()
+            .map(|a| project_agent(a, mount_previews))
+            .collect(),
     }
 }
 
@@ -585,13 +603,32 @@ fn preview_worker_from_template(
     }
 }
 
-fn project_agent(a: &Agent) -> LiveAgentRow {
+fn project_agent(a: &Agent, previews: &BTreeMap<String, String>) -> LiveAgentRow {
     let pending = a
         .spec
         .inbox
         .iter()
         .filter(|m| m.seq > a.status.delivered_seq)
         .count();
+    let turns = a
+        .status
+        .turns
+        .iter()
+        .map(|t| LiveTurnView {
+            seq: t.delivery_seq,
+            phase: format!("{:?}", t.phase).to_lowercase(),
+            input_size: t.input_ref.size,
+            input_preview: previews.get(&t.input_ref.id).cloned(),
+            events_size: t.events_ref.as_ref().map(|r| r.size),
+            events_preview: t
+                .events_ref
+                .as_ref()
+                .and_then(|r| previews.get(&r.id).cloned()),
+            usage: t.usage,
+            summary: t.summary.clone(),
+            error: t.error.clone(),
+        })
+        .collect();
     LiveAgentRow {
         agent_id: a.meta.id.as_str().to_owned(),
         name: a.spec.name.as_str().to_owned(),
@@ -610,6 +647,7 @@ fn project_agent(a: &Agent) -> LiveAgentRow {
         inbox_pending: pending,
         delivered_seq: a.status.delivered_seq,
         usage: a.status.usage,
+        turns,
         last_summary: a.status.last_summary.as_deref().map(str::to_owned),
         last_error: a.status.last_error.as_deref().map(str::to_owned),
     }
@@ -632,7 +670,7 @@ fn build_worker_logs(events: &[DomainEvent]) -> BTreeMap<String, Vec<LiveLogLine
         let Some(wid) = ev.worker_id.as_deref() else {
             continue;
         };
-        let level = if ev.kind.contains("failed") {
+        let level = if ev.kind.contains("failed") || ev.kind.contains("rejected") {
             "err"
         } else if ev.kind.contains("succeeded") || ev.kind.contains("merged") {
             "ok"

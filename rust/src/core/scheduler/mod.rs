@@ -473,7 +473,10 @@ impl Scheduler {
                 if !children.is_empty() && children.iter().all(|c| c.status.phase.is_terminal()) {
                     let prev = parent.meta.revision;
                     parent.spec.awaiting_children = false;
-                    let paid = parent.spec.parent_agent_id.as_deref().map(str::to_owned);
+                    let paid = children
+                        .iter()
+                        .find_map(|c| c.spec.parent_agent_id.as_deref())
+                        .map(str::to_owned);
                     self.api.update_worker_spec(
                         &self.actor(),
                         &parent.meta.id,
@@ -508,7 +511,10 @@ impl Scheduler {
             let prev = parent.meta.revision;
             parent.spec.awaiting_children = false;
             parent.spec.joined_outputs.extend(merged_outputs);
-            let paid = parent.spec.parent_agent_id.as_deref().map(str::to_owned);
+            let paid = children
+                .iter()
+                .find_map(|c| c.spec.parent_agent_id.as_deref())
+                .map(str::to_owned);
             self.api.update_worker_spec(
                 &self.actor(),
                 &parent.meta.id,

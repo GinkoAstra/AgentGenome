@@ -314,11 +314,38 @@ impl Scheduler {
                 "pod permissions disallow expand",
             ));
         }
+        let mut caller = self.api.get_agent(from_agent_id)?;
         for child in &children {
             if !child.permissions.is_subset_of(&parent.spec.permissions) {
                 return Err(crate::Error::unauthorized(
                     "expanded child permissions exceed parent permissions",
                 ));
+            }
+            for ca in &child.agents {
+                if !write_paths_within(&ca.write_paths, &caller.spec.write_paths) {
+                    return Err(crate::Error::unauthorized(
+                        "expanded child write_paths exceed caller write_paths",
+                    ));
+                }
+                if !host_tools_within(
+                    &ca.host_tools,
+                    &caller.spec.host_tools,
+                    parent.spec.permissions.allow_shell,
+                ) {
+                    return Err(crate::Error::unauthorized(
+                        "expanded child host_tools exceed caller host_tools",
+                    ));
+                }
+                if !child.permissions.allowed_tools.contains("*")
+                    && ca
+                        .granted_tools
+                        .iter()
+                        .any(|g| !child.permissions.allowed_tools.contains(g))
+                {
+                    return Err(crate::Error::unauthorized(
+                        "expanded child agent granted_tools exceed child allowed_tools",
+                    ));
+                }
             }
         }
         validate_worker_templates(&children, &parent.spec.remaining_quota)?;
@@ -367,7 +394,6 @@ impl Scheduler {
             prev,
             "expand_sub_workers",
         )?;
-        let mut caller = self.api.get_agent(from_agent_id)?;
         let crev = caller.meta.revision;
         caller.spec.desired = DesiredState::Stopped;
         self.api.update_agent_spec(
@@ -379,6 +405,56 @@ impl Scheduler {
         )?;
         Ok(())
     }
+}
+
+fn write_paths_within(child_paths: &[String], parent_paths: &[String]) -> bool {
+    if child_paths.is_empty() {
+        return true;
+    }
+    if parent_paths.is_empty() {
+        return false;
+    }
+    if parent_paths.iter().any(|p| p == "*" || p == "**") {
+        return true;
+    }
+    child_paths.iter().all(|cpat| {
+        if cpat == "*" || cpat == "**" {
+            return false;
+        }
+        if let Some(cprefix) = cpat.strip_suffix("/**") {
+            parent_paths.iter().any(|ppat| {
+                ppat.strip_suffix("/**")
+                    .is_some_and(|pp| cprefix == pp || cprefix.starts_with(&format!("{pp}/")))
+            })
+        } else {
+            parent_paths.iter().any(|ppat| {
+                if let Some(pp) = ppat.strip_suffix("/**") {
+                    cpat == pp || cpat.starts_with(&format!("{pp}/"))
+                } else {
+                    cpat == ppat
+                }
+            })
+        }
+    })
+}
+
+fn host_tools_within(child_tools: &[String], parent_tools: &[String], allow_shell: bool) -> bool {
+    if !allow_shell
+        && child_tools.iter().any(|t| {
+            matches!(
+                t.to_ascii_lowercase().as_str(),
+                "bash" | "sh" | "run_command"
+            )
+        })
+    {
+        return false;
+    }
+    if child_tools.is_empty() || parent_tools.iter().any(|t| t == "*") {
+        return true;
+    }
+    child_tools
+        .iter()
+        .all(|ct| parent_tools.iter().any(|pt| pt.eq_ignore_ascii_case(ct)))
 }
 
 fn matches_target(id: &str, name: &str, role: &str, target: &MentionTarget) -> bool {

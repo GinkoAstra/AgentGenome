@@ -73,9 +73,9 @@ sequenceDiagram
 
 ### Strict Write-Ownership Separation
 
-- **`CoreApi`:** Single gatekeeper for authentication (`publisher` vs. `agent:<run>:<worker>:<agent>`), idempotency keys, single-column `Spec` vs. `Status` SQLite CAS updates, and monotonic `DomainEvent` (`event_seq`) broadcasting.
-- **`Scheduler`:** Pure logical state reconciler with **zero OS/process I/O**. Subscribes to `CoreApi` Watch events, evaluates `Node` dependencies, `startGate` approvals, top-level `output_bindings`, intra-stage `Worker` `dependsOn` / `JoinRule` convergence, `Quota` conservation, and `PrimitiveIntent` resolution (`Fork`, `Merge`, `Mention`, `Expand`), writing `Worker`/`Agent` `Spec` and `Run`/`Node` phase transitions.
-- **`PodController` (Local Kubelet):** Subscribes to Watch events (with a `200ms` safety tick and automatic `Lagged` recovery) inside `spawn_blocking` isolation so slow Git or container operations never block the async HTTP server or `Scheduler`. Manages physical Pod directories, mounts immutable blobs, enforces `write_paths` worktree rollbacks, runs `spec/verify_*.py` before sealing `main` merges, invokes `AgentRuntime`, and reports observed `ContainerObservation` / `WorkerStatus` back to `CoreApi`.
+- **`CoreApi`:** Single gatekeeper for authentication (`publisher` vs. `agent|<run>|<worker>|<agent>`), idempotency keys, single-column `Spec` vs. `Status` SQLite CAS updates, 100% `AgentToolGateway` operation audit (`agent_tool_called` / `agent_tool_rejected` for all 8 Pod primitives), and monotonic `DomainEvent` (`event_seq`) broadcasting.
+- **`Scheduler`:** Pure logical state reconciler with **zero OS/process I/O**. Subscribes to `CoreApi` Watch events, evaluates `Node` dependencies, `startGate` approvals, top-level `output_bindings`, intra-stage `Worker` `dependsOn` / `JoinRule` convergence, `Quota` & sandbox confinement, and turn-boundary-gated `PrimitiveIntent` resolution (`Fork`, `Merge`, `Mention`, `Expand`), writing `Worker`/`Agent` `Spec` and `Run`/`Node` phase transitions.
+- **`PodController` (Local Kubelet):** Subscribes to Watch events (with a `200ms` safety tick and automatic `Lagged` recovery) inside `spawn_blocking` isolation so slow Git or container operations never block the async HTTP server or `Scheduler`. Renders each turn's prompt and freezes `input_ref` (`ArtifactRef`) + `TurnRecord(Starting)` into `CoreApi` **before** dispatching `AgentRuntime::deliver` (Spec-First), manages physical Pod directories, mounts immutable blobs, enforces UTF-8-safe `write_paths` worktree rollbacks, runs `spec/verify_*.py` before sealing `main` merges, and commits `events_ref` + accumulated `Usage` back into `AgentStatus.turns`.
 
 ---
 
@@ -96,12 +96,12 @@ Every `Worker` Pod receives an isolated physical namespace managed by `GitNamesp
 `core::protocol::cri::AgentRuntime` treats every execution backend as a single stateless container lifecycle:
 
 - `capabilities() -> RuntimeCapabilities` (`resumable_session`, `checkpoint`, `exact_provider_usage`, `native_tools`)
-- `start(&ContainerStartSpec, &TurnInput) -> Result<ContainerHandle>`
-- `deliver(&ContainerHandle, &ContainerStartSpec, &TurnInput) -> Result<DeliveryReceipt>`
-- `observe(&ContainerHandle) -> Result<ContainerObservation>`
-- `stop(&ContainerHandle, reason: &str) -> Result<StopReceipt>`
+- `start(&ContainerStartSpec) -> Result<ContainerHandle>`
+- `deliver(&ContainerHandle, &TurnInput) -> Result<DeliveryReceipt>` *(stateless: receives pre-rendered `rendered_prompt` and authoritative `session_ref` from `CoreApi`)*
+- `observe(&ContainerHandle) -> Result<ContainerObservation>` *(returns folded phase, usage, `session_ref`, and normalized `events_jsonl`)*
+- `stop(&ContainerHandle, request_id: &str) -> Result<StopReceipt>`
 - `checkpoint(&ContainerHandle)` / `restore(...)` *(explicitly returns `CapabilityUnsupported` when unsupported by a vendor driver)*
-- `read_log(&ContainerHandle, offset, limit) -> Result<LogPage>`
+- `read_log(agent_id: &str, offset, limit) -> Result<LogPage>`
 
 ### Bidirectional Unified IR (`ToolMcpMount` + `AgentEvent`)
 
@@ -114,7 +114,7 @@ Vendor drivers (`PiDriver`, `CliDriver` for `codex` / `qoder` / `claude`, and `P
 SessionBound · TurnStarted · AssistantText · UsageReported · ToolStarted · ToolFinished · TurnCompleted · TurnFailed
 ```
 
-Event folding into `ContainerObservation` (status transitions, token/tool usage accounting, and sanitized log pagination) is implemented **once** in `adapter::runtime::SharedAgentRuntime`.
+Event folding into `ContainerObservation` (status transitions, token/tool usage accounting, normalized `events_jsonl`, and sanitized log pagination) is implemented **once** in `adapter::runtime::SharedAgentRuntime`, whose `ProcessSlot` holds only the active OS `Child` process (zero shadow session or history state outside `CoreApi`).
 
 ---
 
@@ -127,7 +127,7 @@ Event folding into `ContainerObservation` (status transitions, token/tool usage 
 | `runs` | `RunSpec` (`GraphDefinition`, `inputs`, `output_bindings`, `desired`) + `RunStatus` + `revision` CAS |
 | `nodes` | Stage `NodeSpec` (`contract`, `start_gate`, `root_workers`) + `NodeStatus` (`gate_approved`, `outputs`) + `revision` CAS |
 | `workers` | Pod `WorkerSpec` (`parent_worker_id`, `depends_on`, `join_rule`, `quota`, `branches`, `mounts`) + `WorkerStatus` + `revision` CAS |
-| `agents` | Container `AgentSpec` (`backend`, `model`, `mount_branch`, `write_paths`, `inbox`) + `AgentStatus` (`usage`, `session_ref`) + `revision` CAS |
+| `agents` | Container `AgentSpec` (`backend`, `model`, `mount_branch`, `write_paths`, `inbox`) + `AgentStatus` (`usage`, `session_ref`, `turns: Vec<TurnRecord>`) + `revision` CAS |
 | `intents` | Declarative `PrimitiveIntent` queue (`Fork`, `Merge`, `Mention`, `Expand`) and resolution receipts |
 | `memory_index` | Structured cross-Run `MemoryEntry` store queried on demand via `query_memory` |
 | `events` | Append-only `DomainEvent` log ordered by monotonic `seq` |

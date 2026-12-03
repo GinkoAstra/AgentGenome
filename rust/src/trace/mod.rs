@@ -117,11 +117,19 @@ impl TraceService {
                 for art in wn.worker.spec.mounts.values() {
                     refs.insert(art.id.as_str(), art);
                 }
+                for ag in &wn.agents {
+                    for tr in &ag.status.turns {
+                        refs.insert(tr.input_ref.id.as_str(), &tr.input_ref);
+                        if let Some(ref ev_ref) = tr.events_ref {
+                            refs.insert(ev_ref.id.as_str(), ev_ref);
+                        }
+                    }
+                }
             }
         }
         let mut out = BTreeMap::new();
         for (id, art) in refs {
-            if art.size > 32_768 {
+            if art.size > 65_536 {
                 continue;
             }
             if let Ok(bytes) = self.api.get_artifact(&actor, art)

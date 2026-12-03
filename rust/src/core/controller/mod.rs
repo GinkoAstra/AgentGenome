@@ -8,12 +8,14 @@ pub use namespace::{GitNamespaceManager, LocalWorktreeMaterializer};
 use crate::core::api::CoreApi;
 use crate::core::protocol::cri::{AgentRuntime, ContainerHandle, ContainerStartSpec, TurnInput};
 use crate::core::protocol::entities::{
-    Agent, AgentPhase, AgentStatus, DesiredState, MergeConflict, PendingMergeSpec, Worker,
-    WorkerPhase,
+    Agent, AgentPhase, AgentStatus, DesiredState, MergeConflict, PendingMergeSpec, TurnRecord,
+    Worker, WorkerPhase,
 };
 use crate::core::protocol::model::{Actor, Usage, new_id, now_rfc3339};
 use crate::core::protocol::ports::MergeOutcome;
-use crate::core::protocol::primitives::{AgentBootstrapBundle, MemoryEntry, MemoryQuery};
+use crate::core::protocol::primitives::{
+    AgentBootstrapBundle, MailEnvelope, MemoryEntry, MemoryQuery,
+};
 use crate::core::protocol::{Error, ErrorCode, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -409,13 +411,20 @@ impl PodController {
                 .report_agent_status(&self.actor(), &agent.meta.id, &agent.status, rev);
         }
         let start_spec = self.build_start_spec(worker, &agent, &wt_path, peers)?;
-        let handle = rt.start(&start_spec)?;
-        let delivered_seq = deliver_pending_mail(rt.as_ref(), &handle, &agent)?;
+        let mut handle = rt.start(&start_spec)?;
+        handle.session_ref = agent.status.session_ref.clone();
+        let prev_delivered_seq = agent.status.delivered_seq;
+        let (mut agent, delivered_seq, failed_deliver) =
+            self.deliver_pending_mail_spec_first(rt.as_ref(), &handle, &start_spec, agent)?;
+        if failed_deliver {
+            return Ok(agent);
+        }
+        handle.session_ref = agent.status.session_ref.clone();
         let mut obs = rt.observe(&handle)?;
         let turn_just_finished = !matches!(
             obs.phase,
             AgentPhase::Waiting | AgentPhase::Starting | AgentPhase::Active
-        ) && (delivered_seq > agent.status.delivered_seq
+        ) && (delivered_seq > prev_delivered_seq
             || matches!(
                 agent.status.phase,
                 AgentPhase::Starting | AgentPhase::Active
@@ -453,13 +462,48 @@ impl PodController {
                     .sync_branch_head(pod_dir, &agent.spec.mount_branch);
             }
         }
+
+        let mut next_turns = agent.status.turns.clone();
+        if let Some(turn_rec) = next_turns
+            .iter_mut()
+            .find(|t| t.delivery_seq == delivered_seq)
+        {
+            turn_rec.phase = obs.phase;
+            turn_rec.usage = obs.usage;
+            turn_rec.summary = obs.summary.clone();
+            turn_rec.error = obs.error.clone();
+            if !matches!(
+                obs.phase,
+                AgentPhase::Waiting | AgentPhase::Starting | AgentPhase::Active
+            ) && turn_rec.events_ref.is_none()
+                && let Some(ref jsonl) = obs.events_jsonl
+                && !jsonl.trim().is_empty()
+            {
+                turn_rec.events_ref = Some(self.api.put_artifact(
+                    &self.actor(),
+                    jsonl.as_bytes(),
+                    "application/x-ndjson",
+                )?);
+            }
+        }
+        let total_usage = if next_turns.is_empty() {
+            obs.usage
+        } else {
+            let mut acc = Usage::default();
+            for t in &next_turns {
+                acc.accumulate(&t.usage);
+            }
+            acc
+        };
+
         let next_status = AgentStatus {
             phase: obs.phase,
             worktree_path: Some(handle.worktree_path),
-            session_ref: obs.session_ref,
+            session_ref: obs.session_ref.or_else(|| agent.status.session_ref.clone()),
             pid: obs.pid,
             delivered_seq,
-            usage: obs.usage,
+            usage: total_usage,
+            turns: next_turns,
             last_summary: obs.summary,
             last_error: obs.error,
         };
@@ -470,6 +514,96 @@ impl PodController {
         agent.status = next_status;
         self.api
             .report_agent_status(&self.actor(), &agent.meta.id, &agent.status, rev)
+    }
+
+    fn deliver_pending_mail_spec_first(
+        &self,
+        rt: &dyn AgentRuntime,
+        handle: &ContainerHandle,
+        start_spec: &ContainerStartSpec,
+        mut agent: Agent,
+    ) -> Result<(Agent, u64, bool)> {
+        let delivered_seq = agent.status.delivered_seq;
+        if matches!(
+            agent.status.phase,
+            AgentPhase::Starting | AgentPhase::Active
+        ) {
+            return Ok((agent, delivered_seq, false));
+        }
+        let pending: Vec<MailEnvelope> = agent
+            .spec
+            .inbox
+            .iter()
+            .filter(|m| m.seq > delivered_seq)
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return Ok((agent, delivered_seq, false));
+        }
+        let max_seq = pending.iter().map(|m| m.seq).max().unwrap_or(delivered_seq);
+        let rendered_prompt = render_turn_prompt(start_spec, &agent.spec.backend_ref, &pending);
+
+        // Spec-first: freeze `input_ref` into `CoreApi` ArtifactStore & commit `Starting` + `delivered_seq`
+        // BEFORE dispatching the OS process via `rt.deliver`!
+        if agent.status.turns.iter().all(|t| t.delivery_seq != max_seq) {
+            let input_ref = self.api.put_artifact(
+                &self.actor(),
+                rendered_prompt.as_bytes(),
+                "text/markdown",
+            )?;
+            agent.status.turns.push(TurnRecord {
+                delivery_seq: max_seq,
+                phase: AgentPhase::Starting,
+                input_ref,
+                events_ref: None,
+                usage: Usage::default(),
+                summary: None,
+                error: None,
+            });
+            agent.status.phase = AgentPhase::Starting;
+            agent.status.delivered_seq = max_seq;
+            agent.status.worktree_path = Some(handle.worktree_path.clone());
+            let rev = agent.meta.revision;
+            agent =
+                self.api
+                    .report_agent_status(&self.actor(), &agent.meta.id, &agent.status, rev)?;
+        }
+
+        match rt.deliver(
+            handle,
+            &TurnInput {
+                delivery_seq: max_seq,
+                messages: pending,
+                rendered_prompt,
+                session_ref: agent.status.session_ref.clone(),
+            },
+        ) {
+            Ok(receipt) if receipt.accepted => Ok((agent, max_seq, false)),
+            Ok(_) => Ok((agent, delivered_seq, false)),
+            Err(err) if err.code == ErrorCode::Busy => Ok((agent, delivered_seq, false)),
+            Err(err) => {
+                let msg = err.message;
+                if let Some(tr) = agent
+                    .status
+                    .turns
+                    .iter_mut()
+                    .find(|t| t.delivery_seq == max_seq)
+                {
+                    tr.phase = AgentPhase::Failed;
+                    tr.error = Some(msg.clone());
+                }
+                agent.status.phase = AgentPhase::Failed;
+                agent.status.last_error = Some(msg);
+                let rev = agent.meta.revision;
+                let updated = self.api.report_agent_status(
+                    &self.actor(),
+                    &agent.meta.id,
+                    &agent.status,
+                    rev,
+                )?;
+                Ok((updated, max_seq, true))
+            }
+        }
     }
 
     fn build_start_spec(
@@ -571,39 +705,45 @@ fn sync_pod_spec_into_status(api: &CoreApi, pod_dir: &Path, worker: &mut Worker)
     Ok(dirty)
 }
 
-fn deliver_pending_mail(
-    rt: &dyn AgentRuntime,
-    handle: &ContainerHandle,
-    agent: &Agent,
-) -> Result<u64> {
-    let mut delivered_seq = agent.status.delivered_seq;
-    let pending: Vec<_> = agent
-        .spec
-        .inbox
-        .iter()
-        .filter(|m| m.seq > delivered_seq)
-        .cloned()
-        .collect();
-    if pending.is_empty() {
-        return Ok(delivered_seq);
+fn render_turn_prompt(
+    spec: &ContainerStartSpec,
+    backend_ref: &str,
+    messages: &[MailEnvelope],
+) -> String {
+    let b = &spec.bootstrap;
+    let mut buf = format!(
+        "# Pod Goal\n{}\n\n# Sandbox & IO Contract\nbranch={} peers={:?}\nwrite_paths={:?}\nio.inputs={:?}\nio.outputs={:?}\nis_merger={} stage_required_outputs_across_pods={:?}\ngranted_primitives={:?}\n",
+        b.worker_goal,
+        b.mount_branch,
+        b.pod_peers,
+        b.write_paths,
+        b.io_inputs,
+        b.io_outputs,
+        b.is_merger,
+        b.node_required_outputs,
+        spec.granted_tools,
+    );
+    if backend_ref == "pi"
+        && !spec.granted_tools.is_empty()
+        && spec.tool_endpoint.is_some()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        buf.push_str(&format!(
+            "\n# Pod Primitives CLI Bridge\nInvoke granted Pod primitives via: `{}` agent-tool <tool_name> '<json_args>'\n",
+            exe.display()
+        ));
     }
-    let max_seq = pending.iter().map(|m| m.seq).max().unwrap_or(delivered_seq);
-    match rt.deliver(
-        handle,
-        &TurnInput {
-            delivery_seq: max_seq,
-            messages: pending,
-        },
-    ) {
-        Ok(receipt) if receipt.accepted => {
-            delivered_seq = max_seq;
-            Ok(delivered_seq)
-        }
-        Ok(_) => Ok(delivered_seq),
-        // Defer boundary mail when container turn is actively executing (`InjectAtBoundary`).
-        Err(err) if err.code == ErrorCode::Busy => Ok(delivered_seq),
-        Err(err) => Err(err),
+    buf.push_str(&format!(
+        "\n# Agent Instructions\n{}\n\n# Incoming Mail\n",
+        spec.instructions
+    ));
+    for msg in messages {
+        buf.push_str(&format!(
+            "- [seq={}] from @{}: {}\n",
+            msg.seq, msg.from, msg.summary
+        ));
     }
+    buf
 }
 
 fn missing_agent_input(wt_path: &Path, io_inputs: &[String]) -> Option<String> {

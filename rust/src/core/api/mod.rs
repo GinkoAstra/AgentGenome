@@ -284,6 +284,19 @@ impl CoreApi {
         self.repo.watch_events(run_id, after_seq, limit)
     }
 
+    pub fn record_tool_audit(
+        &self,
+        run_id: &str,
+        node_id: Option<&str>,
+        worker_id: Option<&str>,
+        agent_id: Option<&str>,
+        kind: &str,
+        summary: &str,
+    ) -> Result<()> {
+        self.emit(run_id, node_id, worker_id, agent_id, kind, summary)
+            .map(|_| ())
+    }
+
     // ── Agent Intents & Memory Index ────────────────────────────────────────
 
     pub fn submit_intent(&self, actor: &Actor, intent: PrimitiveIntent) -> Result<IntentRecord> {
@@ -661,6 +674,7 @@ fn build_initial_agent(
             pid: None,
             delivered_seq: 0,
             usage: Usage::default(),
+            turns: Vec::new(),
             last_summary: None,
             last_error: None,
         },

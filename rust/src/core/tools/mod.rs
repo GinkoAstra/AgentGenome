@@ -100,6 +100,8 @@ impl AgentToolGateway {
     }
 
     pub fn execute(&self, actor: &Actor, call: AgentToolCall) -> Result<AgentToolOutput> {
+        let name = call.tool_name();
+        let detail = summarize_tool_call(&call);
         let run_id = actor
             .run_id
             .as_deref()
@@ -113,52 +115,92 @@ impl AgentToolGateway {
             .as_deref()
             .ok_or_else(|| Error::unauthorized("tool call requires bound agent_id"))?;
 
-        let worker = self.api.get_worker(worker_id)?;
-        let agent = self.api.get_agent(agent_id)?;
-        if worker.spec.run_id != run_id || agent.spec.worker_id != worker.meta.id {
-            return Err(Error::unauthorized(
-                "actor run/worker/agent hierarchy mismatch",
-            ));
-        }
-        let name = call.tool_name();
-        let pod_allows = worker.spec.permissions.allowed_tools.contains("*")
-            || worker.spec.permissions.allowed_tools.contains(name);
-        if !pod_allows {
-            return Err(Error::unauthorized(format!(
-                "tool `{name}` disallowed by pod PermissionSet"
-            )));
-        }
-        let agent_allows = agent
-            .spec
-            .granted_tools
-            .iter()
-            .any(|t| t == "*" || t == name);
-        if !agent_allows {
-            return Err(Error::unauthorized(format!(
-                "tool `{name}` not in agent granted_tools"
-            )));
-        }
+        let worker = match self.api.get_worker(worker_id) {
+            Ok(w) => w,
+            Err(err) => {
+                let _ = self.api.record_tool_audit(
+                    run_id,
+                    None,
+                    Some(worker_id),
+                    Some(agent_id),
+                    "agent_tool_rejected",
+                    &format!("{name}: {}", err.message),
+                );
+                return Err(err);
+            }
+        };
+        let node_id = worker.spec.node_id.clone();
 
-        match call {
-            AgentToolCall::QueryMemory { .. }
-            | AgentToolCall::PutMemory { .. }
-            | AgentToolCall::PutArtifact { .. } => self.execute_data_tool(
-                actor,
-                run_id,
-                worker_id,
-                agent_id,
-                worker.spec.node_id,
-                agent.spec.mount_branch,
-                call,
-            ),
-            _ => self.execute_pod_primitive(
-                actor,
-                worker_id,
-                agent_id,
-                worker.status.main_head_rev,
-                call,
-            ),
+        let outcome = (|| -> Result<AgentToolOutput> {
+            let agent = self.api.get_agent(agent_id)?;
+            if worker.spec.run_id != run_id || agent.spec.worker_id != worker.meta.id {
+                return Err(Error::unauthorized(
+                    "actor run/worker/agent hierarchy mismatch",
+                ));
+            }
+            let pod_allows = worker.spec.permissions.allowed_tools.contains("*")
+                || worker.spec.permissions.allowed_tools.contains(name);
+            if !pod_allows {
+                return Err(Error::unauthorized(format!(
+                    "tool `{name}` disallowed by pod PermissionSet"
+                )));
+            }
+            let agent_allows = agent
+                .spec
+                .granted_tools
+                .iter()
+                .any(|t| t == "*" || t == name);
+            if !agent_allows {
+                return Err(Error::unauthorized(format!(
+                    "tool `{name}` not in agent granted_tools"
+                )));
+            }
+
+            match call {
+                AgentToolCall::QueryMemory { .. }
+                | AgentToolCall::PutMemory { .. }
+                | AgentToolCall::PutArtifact { .. } => self.execute_data_tool(
+                    actor,
+                    run_id,
+                    worker_id,
+                    agent_id,
+                    worker.spec.node_id,
+                    agent.spec.mount_branch,
+                    call,
+                ),
+                _ => self.execute_pod_primitive(
+                    actor,
+                    worker_id,
+                    agent_id,
+                    worker.status.main_head_rev,
+                    call,
+                ),
+            }
+        })();
+
+        match &outcome {
+            Ok(out) => {
+                let _ = self.api.record_tool_audit(
+                    run_id,
+                    Some(&node_id),
+                    Some(worker_id),
+                    Some(agent_id),
+                    "agent_tool_called",
+                    &format!("{name}({detail}) -> {}", summarize_tool_output(out)),
+                );
+            }
+            Err(err) => {
+                let _ = self.api.record_tool_audit(
+                    run_id,
+                    Some(&node_id),
+                    Some(worker_id),
+                    Some(agent_id),
+                    "agent_tool_rejected",
+                    &format!("{name}({detail}) -> {}", err.message),
+                );
+            }
         }
+        outcome
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -296,5 +338,49 @@ impl AgentToolGateway {
         };
         let record = self.api.submit_intent(actor, intent)?;
         Ok(AgentToolOutput::IntentSubmitted { record })
+    }
+}
+
+fn summarize_tool_call(call: &AgentToolCall) -> String {
+    match call {
+        AgentToolCall::Diff { base_ref, head_ref } => format!("{base_ref}..{head_ref}"),
+        AgentToolCall::QueryMemory { tag, keyword, .. } => {
+            format!("tag={:?} kw={:?}", tag, keyword)
+        }
+        AgentToolCall::PutMemory { tag, summary, .. } => {
+            let short: String = summary.chars().take(60).collect();
+            format!("tag={tag} {short}")
+        }
+        AgentToolCall::PutArtifact { media_type, .. } => format!("media={media_type}"),
+        AgentToolCall::Fork { branch_name, .. } => format!("branch={branch_name}"),
+        AgentToolCall::Merge {
+            source_branch,
+            seal_pod,
+            outputs,
+            ..
+        } => format!(
+            "src={source_branch} seal={seal_pod} outputs={}",
+            outputs.len()
+        ),
+        AgentToolCall::Mention {
+            target, summary, ..
+        } => {
+            let short: String = summary.chars().take(60).collect();
+            format!("{target:?}: {short}")
+        }
+        AgentToolCall::Expand {
+            children,
+            join_rule,
+        } => format!("children={} join={join_rule:?}", children.len()),
+    }
+}
+
+fn summarize_tool_output(out: &AgentToolOutput) -> String {
+    match out {
+        AgentToolOutput::Memories { items } => format!("{} memories", items.len()),
+        AgentToolOutput::MemorySaved { entry } => entry.memory_id.clone(),
+        AgentToolOutput::ArtifactSaved { artifact } => artifact.id.clone(),
+        AgentToolOutput::Diff { view } => format!("{} changed_files", view.changed_files.len()),
+        AgentToolOutput::IntentSubmitted { record } => record.intent_id.clone(),
     }
 }

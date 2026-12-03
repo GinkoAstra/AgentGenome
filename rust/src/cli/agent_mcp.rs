@@ -8,8 +8,8 @@
 
 use crate::core::client::CoreClient;
 use crate::core::controller::LocalWorktreeMaterializer;
-use crate::core::protocol::entities::{JoinRule, WorkerTemplate};
-use crate::core::protocol::model::ArtifactRef;
+use crate::core::protocol::entities::{AgentTemplate, JoinRule, PodRoutingPolicy, WorkerTemplate};
+use crate::core::protocol::model::{ArtifactRef, PermissionSet, Quota};
 use crate::core::protocol::ports::WorkspaceMaterializer;
 use crate::core::protocol::primitives::{MentionTarget, SignalImpact};
 use crate::core::protocol::{Error, Result};
@@ -235,12 +235,26 @@ fn all_pod_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "expand",
-            "description": "Decompose current task into child Worker Pods within remaining conserved Quota.",
+            "description": "Decompose current task into parallel/dependent child Worker Pods within remaining conserved Quota (`join` automatically resumes you with child outputs).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "children": { "type": "array", "items": { "type": "object" } },
-                    "join_rule": { "description": "`\"all\"` or `{\"any\": k}`" }
+                    "children": {
+                        "type": "array",
+                        "description": "List of child sub-tasks (`{id, goal, instructions, depends_on, write_paths}` or full `WorkerTemplate`)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Short local ID (e.g. `part_a`)" },
+                                "goal": { "type": "string", "description": "Child Pod objective" },
+                                "instructions": { "type": "string", "description": "Detailed instructions for child Agent" },
+                                "depends_on": { "type": "array", "items": { "type": "string" } },
+                                "write_paths": { "type": "array", "items": { "type": "string" } }
+                            },
+                            "required": ["id", "goal"]
+                        }
+                    },
+                    "join_rule": { "description": "`\"all\"` (default) or `{\"any\": k}`" }
                 },
                 "required": ["children"]
             }
@@ -306,11 +320,9 @@ pub async fn execute_container_tool(
     tool_name: &str,
     args: &Value,
 ) -> Result<AgentToolOutput> {
-    if !env.allows(tool_name) {
-        return Err(Error::unauthorized(format!(
-            "tool `{tool_name}` is not in this container's granted_tools"
-        )));
-    }
+    // Do NOT short-circuit `granted_tools` purely client-side when a server is reachable:
+    // forwarding to `/v1/agent/tool` ensures `CoreApi` enforces RBAC AND records
+    // `agent_tool_rejected` in the central SQLite `events` audit log!
     let client = CoreClient::new(&env.endpoint, &env.token, Duration::from_secs(15))?;
 
     let call = match tool_name {
@@ -400,7 +412,9 @@ pub async fn execute_container_tool(
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
 
-            if let Some(files_map) = args.get("output_files").and_then(Value::as_object) {
+            if env.allows("merge")
+                && let Some(files_map) = args.get("output_files").and_then(Value::as_object)
+            {
                 // Materialize outputs from `source_branch` worktree if merging from a peer branch,
                 // falling back to current container worktree.
                 let source_wt = resolve_source_worktree(&env.worktree, &source_branch);
@@ -460,19 +474,32 @@ pub async fn execute_container_tool(
             }
         }
         "expand" => {
-            let children_val = args
-                .get("children")
-                .cloned()
-                .ok_or_else(|| Error::invalid("missing `children`"))?;
-            let children: Vec<WorkerTemplate> = serde_json::from_value(children_val)
-                .map_err(|e| Error::invalid(format!("invalid `children`: {e}")))?;
-            let join_rule: JoinRule = args
-                .get("join_rule")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or(JoinRule::All);
-            AgentToolCall::Expand {
-                children,
-                join_rule,
+            if !env.allows("expand") {
+                AgentToolCall::Expand {
+                    children: Vec::new(),
+                    join_rule: JoinRule::All,
+                }
+            } else {
+                let children_val = args
+                    .get("children")
+                    .cloned()
+                    .ok_or_else(|| Error::invalid("missing `children`"))?;
+                let children =
+                    match serde_json::from_value::<Vec<WorkerTemplate>>(children_val.clone()) {
+                        Ok(full) => full,
+                        Err(_) => {
+                            compile_simple_expand_children(&client, &env.token, &children_val)
+                                .await?
+                        }
+                    };
+                let join_rule: JoinRule = args
+                    .get("join_rule")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or(JoinRule::All);
+                AgentToolCall::Expand {
+                    children,
+                    join_rule,
+                }
             }
         }
         "query_memory" => AgentToolCall::QueryMemory {
@@ -517,7 +544,12 @@ pub async fn execute_container_tool(
             }
         }
         "put_artifact" => {
-            if let Some(rel_path) = args.get("file_path").and_then(Value::as_str) {
+            if !env.allows("put_artifact") {
+                AgentToolCall::PutArtifact {
+                    media_type: "application/octet-stream".into(),
+                    content_base64: String::new(),
+                }
+            } else if let Some(rel_path) = args.get("file_path").and_then(Value::as_str) {
                 let (bytes, inferred_media) = materializer.read_output(&env.worktree, rel_path)?;
                 let media_type = args
                     .get("media_type")
@@ -594,4 +626,308 @@ fn resolve_source_worktree(current_wt: &Path, source_branch: &str) -> PathBuf {
         }
     }
     current_wt.to_path_buf()
+}
+
+#[derive(serde::Deserialize)]
+struct SimpleChildSpec {
+    id: String,
+    #[serde(default)]
+    alias: Option<String>,
+    goal: String,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    depends_on: Vec<String>,
+    #[serde(default)]
+    write_paths: Option<Vec<String>>,
+    #[serde(default)]
+    host_tools: Option<Vec<String>>,
+    #[serde(default)]
+    primitives: Option<Vec<String>>,
+}
+
+async fn compile_simple_expand_children(
+    client: &CoreClient,
+    token: &str,
+    children_val: &Value,
+) -> Result<Vec<WorkerTemplate>> {
+    let specs: Vec<SimpleChildSpec> =
+        serde_json::from_value(children_val.clone()).map_err(|e| {
+            Error::invalid(format!(
+                "invalid `expand.children` (expected `{{id, goal, ...}}` or `WorkerTemplate`): {e}"
+            ))
+        })?;
+    if specs.is_empty() {
+        return Err(Error::invalid("`expand.children` cannot be empty"));
+    }
+
+    let rest = token
+        .strip_prefix("agent|")
+        .ok_or_else(|| Error::unauthorized("invalid container token for expand"))?;
+    let parts: Vec<&str> = rest.splitn(3, '|').collect();
+    if parts.len() != 3 {
+        return Err(Error::unauthorized("malformed container token for expand"));
+    }
+    let (run_id, worker_id, agent_id) = (parts[0], parts[1], parts[2]);
+
+    let trace = client.get_run_trace(run_id).await?;
+    let ctx = extract_parent_context(&trace, worker_id, agent_id)?;
+
+    let n = specs.len() as u64;
+    if ctx.rem_quota.max_depth <= 1 {
+        return Err(Error::new(
+            crate::ErrorCode::DepthExceeded,
+            format!(
+                "cannot expand: parent remaining max_depth ({}) must be > 1",
+                ctx.rem_quota.max_depth
+            ),
+        ));
+    }
+    if ctx.rem_quota.max_wall_secs == 0
+        || ctx.rem_quota.max_provider_calls < n
+        || ctx.rem_quota.max_tool_calls < n
+        || ctx.rem_quota.max_tokens < n
+    {
+        return Err(Error::new(
+            crate::ErrorCode::QuotaExhausted,
+            "insufficient remaining parent quota to split across expanded children",
+        ));
+    }
+    let shares = n.saturating_add(1);
+    let div_share = |avail: u64| -> u64 {
+        if avail >= shares {
+            avail / shares
+        } else {
+            avail / n
+        }
+    };
+    let child_depth = ctx.rem_quota.max_depth - 1;
+    let per_child_quota = Quota {
+        max_provider_calls: div_share(ctx.rem_quota.max_provider_calls),
+        max_tool_calls: div_share(ctx.rem_quota.max_tool_calls),
+        max_tokens: div_share(ctx.rem_quota.max_tokens),
+        max_wall_secs: ctx.rem_quota.max_wall_secs,
+        max_depth: child_depth,
+    };
+
+    let mut out = Vec::with_capacity(specs.len());
+    for s in specs {
+        let granted = match s.primitives {
+            Some(req) => {
+                if !ctx.parent_perms.allowed_tools.contains("*")
+                    && req
+                        .iter()
+                        .any(|t| !ctx.parent_perms.allowed_tools.contains(t))
+                {
+                    return Err(Error::unauthorized(
+                        "expanded child primitives exceed parent allowed_tools",
+                    ));
+                }
+                req
+            }
+            None => {
+                let defaults = ["merge", "put_artifact", "put_memory", "query_memory"];
+                if ctx.parent_perms.allowed_tools.contains("*") {
+                    defaults.iter().map(|x| (*x).to_owned()).collect()
+                } else {
+                    defaults
+                        .iter()
+                        .filter(|x| ctx.parent_perms.allowed_tools.contains(**x))
+                        .map(|x| (*x).to_owned())
+                        .collect()
+                }
+            }
+        };
+        let allowed_set: BTreeSet<String> = granted.iter().cloned().collect();
+        let instr = s.instructions.unwrap_or_else(|| s.goal.clone());
+        let w_paths = match s.write_paths {
+            Some(custom) => {
+                if !client_write_paths_within(&custom, &ctx.write_paths) {
+                    return Err(Error::unauthorized(
+                        "expanded child write_paths exceed parent write_paths",
+                    ));
+                }
+                custom
+            }
+            None => ctx.write_paths.clone(),
+        };
+        let h_tools = match s.host_tools {
+            Some(custom) => {
+                if !client_host_tools_within(&custom, &ctx.host_tools, ctx.parent_perms.allow_shell)
+                {
+                    return Err(Error::unauthorized(
+                        "expanded child host_tools exceed parent host_tools",
+                    ));
+                }
+                custom
+            }
+            None => ctx.host_tools.clone(),
+        };
+
+        out.push(WorkerTemplate {
+            local_id: s.id,
+            alias: s.alias,
+            goal: s.goal,
+            depends_on: s.depends_on,
+            quota: per_child_quota,
+            permissions: PermissionSet {
+                allowed_tools: allowed_set,
+                allow_shell: ctx.parent_perms.allow_shell,
+                allow_expand: ctx.parent_perms.allow_expand && child_depth > 1,
+                allow_merge: ctx.parent_perms.allow_merge,
+            },
+            mounts: BTreeMap::new(),
+            agents: vec![AgentTemplate {
+                name: "main".into(),
+                alias: None,
+                role: "worker".into(),
+                backend_ref: ctx.backend_ref.clone(),
+                agent_ref: "agent:expanded".into(),
+                model: ctx.model.clone(),
+                instructions: instr,
+                mount_branch: "main".into(),
+                host_tools: h_tools,
+                granted_tools: granted,
+                write_paths: w_paths,
+                io_inputs: Vec::new(),
+                io_outputs: Vec::new(),
+            }],
+            routing: PodRoutingPolicy::default(),
+            max_unsealed_idle_nudges: Some(2),
+        });
+    }
+    Ok(out)
+}
+
+struct ParentExpandContext {
+    rem_quota: Quota,
+    parent_perms: PermissionSet,
+    backend_ref: String,
+    model: Option<String>,
+    host_tools: Vec<String>,
+    write_paths: Vec<String>,
+}
+
+fn client_write_paths_within(child_paths: &[String], parent_paths: &[String]) -> bool {
+    if child_paths.is_empty() {
+        return true;
+    }
+    if parent_paths.is_empty() {
+        return false;
+    }
+    if parent_paths.iter().any(|p| p == "*" || p == "**") {
+        return true;
+    }
+    child_paths.iter().all(|cpat| {
+        if cpat == "*" || cpat == "**" {
+            return false;
+        }
+        if let Some(cprefix) = cpat.strip_suffix("/**") {
+            parent_paths.iter().any(|ppat| {
+                ppat.strip_suffix("/**")
+                    .is_some_and(|pp| cprefix == pp || cprefix.starts_with(&format!("{pp}/")))
+            })
+        } else {
+            parent_paths.iter().any(|ppat| {
+                if let Some(pp) = ppat.strip_suffix("/**") {
+                    cpat == pp || cpat.starts_with(&format!("{pp}/"))
+                } else {
+                    cpat == ppat
+                }
+            })
+        }
+    })
+}
+
+fn client_host_tools_within(
+    child_tools: &[String],
+    parent_tools: &[String],
+    allow_shell: bool,
+) -> bool {
+    if !allow_shell
+        && child_tools.iter().any(|t| {
+            matches!(
+                t.to_ascii_lowercase().as_str(),
+                "bash" | "sh" | "run_command"
+            )
+        })
+    {
+        return false;
+    }
+    if child_tools.is_empty() || parent_tools.iter().any(|t| t == "*") {
+        return true;
+    }
+    child_tools
+        .iter()
+        .all(|ct| parent_tools.iter().any(|pt| pt.eq_ignore_ascii_case(ct)))
+}
+
+fn extract_parent_context(
+    trace: &Value,
+    worker_id: &str,
+    agent_id: &str,
+) -> Result<ParentExpandContext> {
+    let nodes = trace
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::internal("trace missing nodes array"))?;
+    for nv in nodes {
+        let Some(ws) = nv.get("workers").and_then(Value::as_array) else {
+            continue;
+        };
+        for wn in ws {
+            let wid = wn.pointer("/worker/meta/id").and_then(Value::as_str);
+            if wid != Some(worker_id) {
+                continue;
+            }
+            let rem_quota: Quota = wn
+                .pointer("/worker/spec/remaining_quota")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let parent_perms: PermissionSet = wn
+                .pointer("/worker/spec/permissions")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let mut backend_ref = "qoder".to_owned();
+            let mut model: Option<String> = None;
+            let mut host_tools: Vec<String> = Vec::new();
+            let mut write_paths: Vec<String> = Vec::new();
+            if let Some(ags) = wn.get("agents").and_then(Value::as_array) {
+                for a in ags {
+                    if a.pointer("/meta/id").and_then(Value::as_str) == Some(agent_id) {
+                        if let Some(b) = a.pointer("/spec/backend_ref").and_then(Value::as_str) {
+                            backend_ref = b.to_owned();
+                        }
+                        model = a
+                            .pointer("/spec/model")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        host_tools = a
+                            .pointer("/spec/host_tools")
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok())
+                            .unwrap_or_default();
+                        write_paths = a
+                            .pointer("/spec/write_paths")
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok())
+                            .unwrap_or_default();
+                    }
+                }
+            }
+            return Ok(ParentExpandContext {
+                rem_quota,
+                parent_perms,
+                backend_ref,
+                model,
+                host_tools,
+                write_paths,
+            });
+        }
+    }
+    Err(Error::not_found(format!(
+        "parent worker `{worker_id}` not found in run trace"
+    )))
 }
