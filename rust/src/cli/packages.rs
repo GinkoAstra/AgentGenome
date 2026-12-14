@@ -5,7 +5,8 @@
 
 use super::install::materialize_builtin_packages;
 use crate::core::client::CoreClient;
-use crate::core::protocol::compiler::{CompiledPackage, compile_package};
+mod toolkit;
+use crate::core::protocol::compiler::CompiledPackage;
 use crate::core::protocol::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -20,6 +21,8 @@ pub struct RuntimeProfile {
     pub backend: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 impl Default for RuntimeProfile {
@@ -27,6 +30,7 @@ impl Default for RuntimeProfile {
         Self {
             backend: "qoder".into(),
             model: None,
+            reasoning_effort: None,
         }
     }
 }
@@ -62,7 +66,17 @@ pub fn compile_with_profile(
     explicit_model: Option<&str>,
     profile: &RuntimeProfile,
 ) -> Result<CompiledPackage> {
-    let initial = compile_package(pkg_dir, explicit_backend, explicit_model)?;
+    compile_with_profile_and_effort(pkg_dir, explicit_backend, explicit_model, None, profile)
+}
+
+pub fn compile_with_profile_and_effort(
+    pkg_dir: &Path,
+    explicit_backend: Option<&str>,
+    explicit_model: Option<&str>,
+    explicit_effort: Option<&str>,
+    profile: &RuntimeProfile,
+) -> Result<CompiledPackage> {
+    let initial = toolkit::compile(pkg_dir, explicit_backend, explicit_model, explicit_effort)?;
     if explicit_backend.is_some() || initial.has_pinned_runtime {
         return Ok(initial);
     }
@@ -71,7 +85,17 @@ pub fn compile_with_profile(
     } else {
         explicit_model
     };
-    compile_package(pkg_dir, Some(profile.backend.as_str()), eff_model)
+    let eff_effort = if initial.reasoning_effort.is_none() {
+        explicit_effort.or(profile.reasoning_effort.as_deref())
+    } else {
+        explicit_effort
+    };
+    toolkit::compile(
+        pkg_dir,
+        Some(profile.backend.as_str()),
+        eff_model,
+        eff_effort,
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +167,13 @@ pub fn resolve_package_ref(ag_home: &Path, raw_ref: Option<&str>) -> Result<Path
 
 pub fn list_packages(ag_home: &Path, profile: &RuntimeProfile) -> Result<Vec<PackageSummary>> {
     let _ = materialize_builtin_packages(ag_home)?;
+    installed_packages(ag_home, profile)
+}
+
+pub(super) fn installed_packages(
+    ag_home: &Path,
+    profile: &RuntimeProfile,
+) -> Result<Vec<PackageSummary>> {
     let root = packages_root(ag_home);
     let mut items = Vec::new();
     if let Ok(entries) = fs::read_dir(&root) {
@@ -403,4 +434,36 @@ pub async fn export_run_outputs(
         );
     }
     Ok(exported)
+}
+
+pub(super) fn policy(dir: &Path) -> Result<crate::core::protocol::entities::WorkloadPolicy> {
+    let doc = crate::core::protocol::yaml_lite::parse_yaml_doc(&fs::read_to_string(
+        dir.join("genome.yaml"),
+    )?)?;
+    let Some(value) = doc.pointer("/spec/policy") else {
+        return Ok(Default::default());
+    };
+    let policy: crate::core::protocol::entities::WorkloadPolicy =
+        serde_json::from_value(value.clone())
+            .map_err(|e| Error::invalid(format!("invalid spec.policy: {e}")))?;
+    policy.validate()?;
+    Ok(policy)
+}
+
+pub(super) fn installed_sop(home: &Path, name: &str) -> Result<CompiledPackage> {
+    validate_safe_segment(name, "installed SOP")?;
+    let root = packages_root(home);
+    let dir = root.join(name);
+    if root.is_symlink()
+        || dir.is_symlink()
+        || dir.join("genome.yaml").is_symlink()
+        || !dir.join("genome.yaml").is_file()
+    {
+        return Err(Error::not_found("installed SOP"));
+    }
+    let pkg = compile_with_profile(&dir, None, None, &RuntimeProfile::load(home))?;
+    if pkg.name != name {
+        return Err(Error::invalid("installed name mismatch"));
+    }
+    Ok(pkg)
 }

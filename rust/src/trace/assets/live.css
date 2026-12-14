@@ -774,3 +774,16 @@ body {
 .live-status.err { color: var(--color-error); }
 .live-status.ok { color: var(--color-success); }
 .live-hint { color: var(--color-text-tertiary); font-size: 13px; padding: 28px 12px; }
+
+.dag-edge.return { stroke: var(--color-warning); stroke-dasharray: 6 4; stroke-width: 1.6; fill: none; }
+.return-label { fill: var(--color-warning); font: 12px var(--font-mono); paint-order: stroke; stroke: var(--color-canvas); stroke-width: 4px; }
+.brief, .runs-fold { overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; }
+.brief { margin: 10px 0; padding: 12px; background: var(--color-bg-container); border-radius: 8px; border: 1px solid var(--color-border); }
+.brief ul, .brief p { margin: 6px 0 0; }
+.brief-badge { color: var(--color-warning); font: 600 12px var(--font-mono); margin-right: 6px; }
+.brief-badge.b100 { color: var(--color-info); }
+.brief-badge.b200 { color: var(--color-success); }
+.brief-badge.b500 { color: var(--color-error); }
+.runs-fold a, .run-parent a { color: var(--color-link); }
+.run-branch { border-left: 2px solid var(--color-border); padding: 4px 0 4px 12px; margin: 4px 8px; }
+.gate-note { padding: 4px 10px; color: var(--color-warning); }

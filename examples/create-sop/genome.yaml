@@ -2,176 +2,102 @@ apiVersion: agentgenome.io/v1
 kind: Genome
 metadata:
   name: create-sop
-  alias: "创建标准 SOP 流程"
-  version: 0.3.0
-  description: "从原始需求与现成脚本出发 -> 业务规则提取与有向图结构检查 -> 100% 脚本复用与逐条规则反例实测成包 -> 网页草案预览链接"
+  alias: "从需求创建可验证的 SOP"
+  version: 0.8.0
+  description: "先审核带编号和流转关系的蓝图，再将确定性工作交给脚本、语义判断交给智能体。每个节点用正反样本独立验收。"
 spec:
   runtime:
     backend: qoder
     model: dfmodel
     requireExactModel: true
   quota:
-    maxProviderCalls: 42
-    maxToolCalls: 110
-    maxTokens: 350000
-    maxWallSecs: 1000
+    maxProviderCalls: 24
+    maxToolCalls: 140
+    maxTokens: 280000
+    maxWallSecs: 900
     maxDepth: 3
-  maxParallelPods: 2
+  maxParallelPods: 3
   io:
     inputs: [raw_requirement, existing_materials]
     outputs:
-      artifact_dag_spec: { fromNode: sop_blueprint, key: artifact_dag_spec }
-      package_archive: { fromNode: verified_package, key: package_archive }
-      draft_preview_receipt: { fromNode: draft_preview_receipt, key: draft_preview_receipt }
+      decision_brief: { fromNode: clarify, key: decision_brief }
+      package_archive: { fromNode: build_package, key: package_archive }
   nodes:
-    - id: sop_blueprint
-      alias: "设计蓝图与工件依赖图"
+    - id: clarify
+      alias: "整理需求与验收标准"
       dependencies: []
       inputs:
         raw_requirement: { fromRunInput: raw_requirement }
         existing_materials: { fromRunInput: existing_materials }
       contract:
-        description: "瓶颈工件：锁定唯一终局产物与可复用现成脚本清单 scope_manifest.json，以及自底向上的逆向工件依赖图 artifact_dag.json 与 dag_mermaid.md"
-        requiredOutputs: [scope_manifest, artifact_dag_spec, dag_mermaid]
-        verifier: spec/verify_blueprint.py
+        description: "只读并行查清 FACTS（可 expand），产出按 1 / 1.1... 编号的图→树活蓝图 decision_brief.md（首轮定顶层图与流转边，续轮按指定编号展开树），显式标注 [纯代码] / [Agent] / [⏸ 门禁] / [留白] 与 ➡️ 默认推荐"
+        requiredOutputs: [decision_brief]
+        verifier: spec/verify_brief.py
       joinRule: all
       workers:
-        - id: scope_inventory_pod
-          alias: "盘点现成脚本与锁定单一目标"
-          goal: "检查原始需求是否混杂多件方向相反的事（若有则拆出独立清单），锁定本次唯一终局产物，并盘点可直接放进 mounts/ 复用的现成脚本"
+        - id: clarify_pod
+          alias: "并行查事实与演进 Index 蓝图"
+          goal: "查清本层 FACTS，产出带 1 / 1.1... 层级编号、流转边、[纯代码]/[Agent]/[⏸ 门禁]/[留白] 边界标签及 ➡️ 默认推荐的 decision_brief.md"
           dependsOn: []
           quota:
-            maxProviderCalls: 6
-            maxToolCalls: 15
-            maxTokens: 50000
-            maxWallSecs: 180
+            maxProviderCalls: 8
+            maxToolCalls: 40
+            maxTokens: 90000
+            maxWallSecs: 300
             maxDepth: 2
           permissions:
-            allowedTools: [merge, put_artifact, put_memory, query_memory]
+            allowedTools: [expand, merge, put_memory, query_memory]
             allowShell: false
-            allowExpand: false
+            allowExpand: true
             allowMerge: true
+          mounts: []
           routing:
-            entryAgents: [scope_analyst]
-            mergers: [scope_analyst]
+            entryAgents: [clarifier]
+            mergers: [clarifier]
           agents:
-            - name: scope_analyst
-              alias: "目标与原料盘点器"
-              ref: agents/scope-analyst.md
+            - name: clarifier
+              alias: "图→树蓝图设计师"
+              index: "1"
+              ref: agents/clarifier.md
               mountBranch: main
-        - id: dag_design_pod
-          alias: "逆向推导工件图与极简做法"
-          goal: "从锁定的终局产物往回倒推前置工件直至现有原料，按默认 1 Worker 1 Agent 与脚本优先原则定出内部做法及可读 alias，经只读审查封板"
-          dependsOn: [scope_inventory_pod]
-          quota:
-            maxProviderCalls: 12
-            maxToolCalls: 30
-            maxTokens: 100000
-            maxWallSecs: 260
-            maxDepth: 2
-          permissions:
-            allowedTools: [diff, mention, merge, put_artifact, put_memory, query_memory]
-            allowShell: true
-            allowExpand: false
-            allowMerge: true
-          mounts:
-            - { from: mounts/scripts/validate_dag_spec.py, to: .genome/scripts/validate_dag_spec.py }
-            - { from: mounts/spec/package_rules.json, to: .genome/spec/package_rules.json }
-          routing:
-            entryAgents: [dag_architect]
-            allowedMentions:
-              dag_architect: [dag_auditor]
-              dag_auditor: [dag_architect]
-            mergers: [dag_auditor]
-          agents:
-            - name: dag_architect
-              alias: "工件图设计器"
-              ref: agents/dag-architect.md
-              mountBranch: feat-dag
-            - name: dag_auditor
-              alias: "只读反黑话审查员"
-              ref: agents/dag-auditor.md
-              mountBranch: main
-    - id: verified_package
-      alias: "编译与实测通过的标准包"
-      dependencies: [sop_blueprint]
+    - id: build_package
+      alias: "构建并验证 SOP 包"
+      dependencies: [clarify]
+      startGate: "请核对蓝图中的输入、输出、现成脚本、外部写入与验收标准。需细化时，带上蓝图和目标编号再次整理需求。确认方案后放行构建包。本次审批只允许成包。"
       inputs:
+        raw_requirement: { fromRunInput: raw_requirement }
         existing_materials: { fromRunInput: existing_materials }
-        scope_manifest: { fromNode: sop_blueprint, key: scope_manifest }
-        artifact_dag_spec: { fromNode: sop_blueprint, key: artifact_dag_spec }
-        dag_mermaid: { fromNode: sop_blueprint, key: dag_mermaid }
+        decision_brief: { fromNode: clarify, key: decision_brief }
       contract:
-        description: "核心工件：同目录配套生成完整包文件，通过静态规则编译，且每个 verify_*.py 检查脚本均通过合格样本放行与残缺样本拦截双向实测"
-        requiredOutputs: [package_archive, verify_selftest_report]
-        verifier: spec/verify_package_bundle.py
+        description: "严格按定稿 decision_brief 的 Index 拓扑与四类标签翻译成包（[纯代码]->原生 Script 与显式输入输出、[Agent]->≤45行正面配方、[⏸ 门禁]->startGate、[留白]->allowExpand 或 NEXT_LOOPS.md），经隔离编译与逐节点合成样本校验出包"
+        requiredOutputs: [package_archive]
+        verifier: spec/verify_package.py
       joinRule: all
       workers:
-        - id: package_build_pod
-          alias: "配套编写包文件并实测检查脚本"
-          goal: "在单一目录内配套写齐 genome.yaml、agents/*.md、spec/verify_*.py、mounts/ 与 tests/，跑通静态检查与检查脚本正反例实测，经只读审查封板"
+        - id: build_pod
+          alias: "按 Index 标签装配包与冒烟"
+          goal: "将定稿 Index 蓝图翻译为干净可移植 SOP 包，跑通 smoke_package.py 后输出 package_archive.tar.gz"
           dependsOn: []
           quota:
-            maxProviderCalls: 16
-            maxToolCalls: 45
-            maxTokens: 140000
-            maxWallSecs: 360
+            maxProviderCalls: 14
+            maxToolCalls: 90
+            maxTokens: 180000
+            maxWallSecs: 540
             maxDepth: 2
           permissions:
-            allowedTools: [diff, mention, merge, put_artifact, put_memory, query_memory]
+            allowedTools: [expand, merge, put_memory, query_memory]
             allowShell: true
-            allowExpand: false
+            allowExpand: true
             allowMerge: true
           mounts:
-            - { from: mounts/spec/package_rules.json, to: .genome/spec/package_rules.json }
-            - { from: mounts/scripts/check_static_rules.py, to: .genome/scripts/check_static_rules.py }
-            - { from: mounts/scripts/run_verifier_selftest.py, to: .genome/scripts/run_verifier_selftest.py }
+            - { from: mounts/reference/minimal-recipe.md, to: .genome/reference/minimal-recipe.md }
+            - { from: mounts/scripts/smoke_package.py, to: .genome/scripts/smoke_package.py }
           routing:
-            entryAgents: [pkg_builder]
-            allowedMentions:
-              pkg_builder: [sop_reviewer]
-              sop_reviewer: [pkg_builder]
-            mergers: [sop_reviewer]
+            entryAgents: [package_author]
+            mergers: [package_author]
           agents:
-            - name: pkg_builder
-              alias: "标准包与检查脚本编写器"
-              ref: agents/pkg-builder.md
-              mountBranch: feat-pkg
-            - name: sop_reviewer
-              alias: "只读精简审查员"
-              ref: agents/sop-reviewer.md
-              mountBranch: main
-    - id: draft_preview_receipt
-      alias: "实时页面预览回执"
-      dependencies: [verified_package]
-      inputs:
-        package_archive: { fromNode: verified_package, key: package_archive }
-        verify_selftest_report: { fromNode: verified_package, key: verify_selftest_report }
-      contract:
-        description: "终局状态回执：已在预览服务注册为 not_applied 草案且返回可点击 /trace/live 看图地址的回执 JSON"
-        requiredOutputs: [draft_preview_receipt]
-        verifier: spec/verify_draft_receipt.py
-      joinRule: all
-      workers:
-        - id: draft_register_pod
-          alias: "注册草案并输出看图链接"
-          goal: "解压通过编译与实测的标准包，直接注册为 not_applied 草案并核验 /trace/live 页面投影可读"
-          dependsOn: []
-          quota:
-            maxProviderCalls: 6
-            maxToolCalls: 15
-            maxTokens: 50000
-            maxWallSecs: 180
-            maxDepth: 2
-          permissions:
-            allowedTools: [merge, put_artifact, put_memory, query_memory]
-            allowShell: true
-            allowExpand: false
-            allowMerge: true
-          routing:
-            entryAgents: [draft_registrar]
-            mergers: [draft_registrar]
-          agents:
-            - name: draft_registrar
-              alias: "草案注册器"
-              ref: agents/draft-registrar.md
+            - name: package_author
+              alias: "Index 成包构建器"
+              index: "2"
+              ref: agents/package-author.md
               mountBranch: main

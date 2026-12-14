@@ -1,220 +1,139 @@
-//! Declarative `PrimitiveIntent` evaluation (`fork`, `merge`, `@`, `expand`) in `Scheduler`.
-//! Consumes `IntentRecord` by value to eliminate redundant cloning.
+//! Turn-boundary intent decisions. Each intent and its side effects commit together.
+use super::*;
+use crate::core::protocol::{graph::validate_worker_templates, primitives::*};
 
-use super::Scheduler;
-use crate::core::protocol::entities::{
-    AgentPhase, BranchSpec, DesiredState, JoinRule, PendingMergeSpec, WorkerTemplate,
-};
-use crate::core::protocol::graph::validate_worker_templates;
-use crate::core::protocol::model::{ArtifactRef, new_id, now_rfc3339};
-use crate::core::protocol::primitives::{
-    IntentRecord, MailDeliveryAction, MailEnvelope, MemoryEntry, MentionTarget, PrimitiveIntent,
-    SignalImpact, classify_signal,
-};
-use crate::core::protocol::{ErrorCode, Result};
-use std::collections::BTreeMap;
-
-impl Scheduler {
-    pub(super) fn process_intents(&self, run_id: &str) -> Result<bool> {
-        let pending = self.api.list_pending_intents(run_id)?;
-        if pending.is_empty() {
-            return Ok(false);
-        }
-        let mut any_applied = false;
-        for record in pending {
-            // Turn-boundary safe handoff: never apply Pod intents while sender is mid-turn,
-            // and discard intents from turns that failed sandbox or exited with unknown tool state.
-            let sender_id = match &record.intent {
-                PrimitiveIntent::Fork { from_agent_id, .. }
-                | PrimitiveIntent::Merge { from_agent_id, .. }
-                | PrimitiveIntent::Mention { from_agent_id, .. }
-                | PrimitiveIntent::Expand { from_agent_id, .. } => from_agent_id.as_str(),
-            };
-            if let Ok(sender) = self.api.get_agent(sender_id) {
-                if matches!(
-                    sender.status.phase,
-                    AgentPhase::Starting | AgentPhase::Active
-                ) {
-                    continue;
-                }
-                if matches!(
-                    sender.status.phase,
-                    AgentPhase::Failed | AgentPhase::Unknown
-                ) {
-                    self.api.resolve_intent(
-                        &self.actor(),
-                        &record.intent_id,
-                        Some("discarded: sender turn failed sandbox or execution check"),
-                    )?;
-                    any_applied = true;
-                    continue;
-                }
-            }
-            let intent_id = record.intent_id.as_str().to_owned();
-            match self.apply_single_intent(record) {
-                Ok(()) => {
-                    self.api.resolve_intent(&self.actor(), &intent_id, None)?;
-                    any_applied = true;
-                }
-                Err(err)
-                    if matches!(
-                        err.code,
-                        ErrorCode::RevisionConflict | ErrorCode::Io | ErrorCode::Busy
-                    ) =>
-                {
-                    return Err(err);
-                }
-                Err(err) => {
-                    self.api
-                        .resolve_intent(&self.actor(), &intent_id, Some(&err.message))?;
-                    any_applied = true;
-                }
-            }
-        }
-        Ok(any_applied)
-    }
-
-    fn apply_single_intent(&self, record: IntentRecord) -> Result<()> {
-        let intent_id = record.intent_id;
-        match record.intent {
-            PrimitiveIntent::Fork {
-                worker_id,
-                branch_name,
-                base_rev,
-                bind_to_agent,
-                ..
-            } => self.apply_fork(&worker_id, branch_name, base_rev, bind_to_agent),
-            PrimitiveIntent::Merge {
-                worker_id,
-                from_agent_id,
-                source_branch,
-                target_branch,
-                expected_main_rev,
-                summary,
-                outputs,
-                output_files,
-                seal_pod,
-            } => self.apply_merge(
-                intent_id,
-                &worker_id,
-                &from_agent_id,
-                source_branch,
-                target_branch,
-                expected_main_rev,
-                summary,
-                outputs,
-                output_files,
-                seal_pod,
-            ),
-            PrimitiveIntent::Mention {
-                worker_id,
-                from_agent_id,
-                target,
-                summary,
-                detail,
-                branch_ref,
-                impact,
-            } => self.apply_mention(
-                &worker_id,
-                &from_agent_id,
-                target,
-                summary,
-                detail,
-                branch_ref,
-                impact,
-            ),
-            PrimitiveIntent::Expand {
-                worker_id,
-                from_agent_id,
-                children,
-                join_rule,
-            } => self.apply_expand(&worker_id, &from_agent_id, children, join_rule),
-        }
-    }
-
-    fn apply_fork(
-        &self,
-        worker_id: &str,
-        branch_name: String,
-        base_rev: String,
-        bind_to_agent: Option<String>,
-    ) -> Result<()> {
-        let mut worker = self.api.get_worker(worker_id)?;
-        let rev = worker.meta.revision;
-        let b_copy = branch_name.as_str().to_owned();
-        worker.spec.branches.insert(
-            b_copy,
-            BranchSpec {
-                name: branch_name.as_str().to_owned(),
-                base_rev,
-                owner_agent_id: bind_to_agent.as_deref().map(str::to_owned),
-            },
-        );
-        self.api.update_worker_spec(
-            &self.actor(),
-            &worker.meta.id,
-            &worker.spec,
-            rev,
-            "fork_branch",
-        )?;
-        if let Some(target_aid) = bind_to_agent {
-            let mut agent = self.api.get_agent(&target_aid)?;
-            let arev = agent.meta.revision;
-            agent.spec.mount_branch = branch_name;
-            self.api.update_agent_spec(
-                &self.actor(),
-                &agent.meta.id,
-                &agent.spec,
-                arev,
-                "bind_forked_branch",
-            )?;
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn apply_merge(
-        &self,
-        request_id: String,
-        worker_id: &str,
-        from_agent_id: &str,
-        source_branch: String,
-        target_branch: String,
-        expected_main_rev: String,
-        summary: String,
-        outputs: BTreeMap<String, ArtifactRef>,
-        output_files: BTreeMap<String, String>,
-        seal_pod: bool,
-    ) -> Result<()> {
-        let mut worker = self.api.get_worker(worker_id)?;
-        let sender = self.api.get_agent(from_agent_id)?;
-        if !worker.spec.permissions.allow_merge {
-            return Err(crate::Error::unauthorized("pod permissions disallow merge"));
-        }
-        if seal_pod && target_branch != "main" {
-            return Err(crate::Error::invalid(
-                "seal_pod=true requires target_branch to be `main`",
-            ));
-        }
-        if !seal_pod && (!outputs.is_empty() || !output_files.is_empty()) {
-            return Err(crate::Error::invalid(
-                "outputs/output_files can only be published when seal_pod=true",
-            ));
-        }
-        let mergers = &worker.spec.routing.mergers;
-        if !mergers.is_empty()
-            && !mergers.contains(&sender.spec.name)
-            && !mergers.contains(&sender.spec.role)
+pub(super) fn next(s: &RunSnapshot, c: &ClusterView) -> Result<Vec<SpecPatch>> {
+    for record in &s.intents {
+        use PrimitiveIntent::*;
+        let sender = match &record.intent {
+            Fork { from_agent_id, .. }
+            | Merge { from_agent_id, .. }
+            | Mention { from_agent_id, .. }
+            | Expand { from_agent_id, .. } => from_agent_id,
+        };
+        let w = s
+            .workers
+            .iter()
+            .find(|w| w.meta.id == record.worker_id)
+            .ok_or_else(|| Error::invalid("unknown worker"))?;
+        if let PrimitiveIntent::Fork {
+            bind_to_agent: Some(target),
+            ..
+        } = &record.intent
+            && s.agents_for(w).any(|a| {
+                a.meta.id == *target
+                    && matches!(a.status.phase, AgentPhase::Starting | AgentPhase::Active)
+            })
         {
-            return Err(crate::Error::unauthorized(format!(
-                "agent `{}` is not an authorized merger for this pod",
-                sender.spec.name
-            )));
+            continue;
         }
-        let rev = worker.meta.revision;
-        worker.spec.pending_merge = Some(PendingMergeSpec {
-            request_id,
-            from_agent_id: from_agent_id.to_owned(),
+        let a = s.agents_for(w).find(|a| a.meta.id == *sender);
+        if w.spec.pending_merge.is_some()
+            || a.is_some_and(|a| {
+                matches!(a.status.phase, AgentPhase::Starting | AgentPhase::Active)
+                    || a.spec
+                        .pending_input
+                        .as_ref()
+                        .is_some_and(|input| a.status.delivered_seq < input.seq)
+            })
+        {
+            continue;
+        }
+        // Keep the original intent queued until the recipient has actually processed
+        // its turn and any child report. A wake replaces the one pending input.
+        if let Mention {
+            target,
+            impact: SignalImpact::AltersNextDecision,
+            ..
+        } = &record.intent
+            && s.agents_for(w).any(|peer| {
+                peer.meta.id != *sender
+                    && matches_target(&peer.meta.id, &peer.spec.name, &peer.spec.role, target)
+                    && defer_mention(s, peer)
+            })
+        {
+            continue;
+        }
+        let result = match a {
+            Some(a)
+                if !matches!(a.status.phase, AgentPhase::Failed | AgentPhase::Unknown)
+                    && !w.status.phase.is_terminal() =>
+            {
+                apply(s, c, w.clone(), a, record)
+            }
+            _ => Err(Error::invalid(
+                "discarded: sender turn failed sandbox or execution check",
+            )),
+        };
+        let mut patches = match result {
+            Ok(p) => p,
+            Err(e) => {
+                return Ok(vec![SpecPatch::Resolve(
+                    record.intent_id.clone(),
+                    Some(e.message),
+                )]);
+            }
+        };
+        patches.push(SpecPatch::Resolve(record.intent_id.clone(), None));
+        return Ok(patches);
+    }
+    Ok(vec![])
+}
+fn defer_mention(s: &RunSnapshot, a: &Agent) -> bool {
+    !a.status.phase.is_quiescent()
+        || a.status.phase == AgentPhase::Failed
+        || a.spec
+            .pending_input
+            .as_ref()
+            .is_some_and(|i| i.seq > a.status.delivered_seq)
+        || a.status
+            .sync
+            .as_ref()
+            .and_then(|v| v.last_exit.as_ref())
+            .is_some_and(|e| !matches!(e.output.brief.status, BriefStatus::Ready | BriefStatus::Ok))
+        || s.children.iter().any(|ch| {
+            ch.spec.waiting_agent_id.as_ref() == Some(&a.meta.id)
+                && !a.spec.resumed_children.contains(&ch.meta.id)
+        })
+}
+
+fn apply(
+    s: &RunSnapshot,
+    c: &ClusterView,
+    mut w: Worker,
+    a: &Agent,
+    r: &IntentRecord,
+) -> Result<Vec<SpecPatch>> {
+    use PrimitiveIntent::*;
+    let mut patches = vec![];
+    match r.intent.clone() {
+        Fork {
+            branch_name,
+            base_rev,
+            bind_to_agent,
+            ..
+        } => {
+            if let Some(id) = &bind_to_agent {
+                let mut target = s
+                    .agents_for(&w)
+                    .find(|x| x.meta.id == *id)
+                    .ok_or_else(|| Error::unauthorized("foreign fork target"))?
+                    .clone();
+                target.spec.mount_branch = branch_name.clone();
+                patches.push(SpecPatch::Agent(target, "bind_forked_branch"));
+            }
+            w.spec.branches.insert(
+                branch_name.clone(),
+                BranchSpec {
+                    name: branch_name,
+                    base_rev,
+                    owner_agent_id: bind_to_agent,
+                },
+            );
+            patches.push(SpecPatch::Worker(w, "fork_branch"));
+        }
+        Merge {
+            from_agent_id,
             source_branch,
             target_branch,
             expected_main_rev,
@@ -222,203 +141,178 @@ impl Scheduler {
             outputs,
             output_files,
             seal_pod,
-        });
-        self.api.update_worker_spec(
-            &self.actor(),
-            &worker.meta.id,
-            &worker.spec,
-            rev,
-            "schedule_merge",
-        )?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn apply_mention(
-        &self,
-        worker_id: &str,
-        from_agent_id: &str,
-        target: MentionTarget,
-        summary: String,
-        detail: Option<String>,
-        branch_ref: Option<String>,
-        impact: SignalImpact,
-    ) -> Result<()> {
-        let worker = self.api.get_worker(worker_id)?;
-        let sender = self.api.get_agent(from_agent_id)?;
-        let mem_id = new_id("mem");
-        let full_summary = match detail {
-            Some(d) => format!("{summary} — {d}"),
-            None => summary.as_str().to_owned(),
-        };
-        self.api.put_memory(
-            &self.actor(),
-            MemoryEntry {
-                memory_id: mem_id.as_str().to_owned(),
-                run_id: worker.spec.run_id.as_str().to_owned(),
-                node_id: worker.spec.node_id.as_str().to_owned(),
-                worker_id: Some(worker_id.to_owned()),
-                agent_id: Some(from_agent_id.to_owned()),
-                branch: branch_ref.as_deref().map(str::to_owned),
-                tag: "mention".into(),
-                summary: full_summary,
-                content_ref: None,
-                created_at: now_rfc3339(),
-            },
-        )?;
-        let action = classify_signal(impact);
-        if action == MailDeliveryAction::SilentIndexOnly {
-            return Ok(());
-        }
-        for mut peer in self.api.list_agents_by_worker(worker_id)? {
-            if peer.meta.id == from_agent_id
-                || !matches_target(&peer.meta.id, &peer.spec.name, &peer.spec.role, &target)
+            ..
+        } => {
+            let mergers = &w.spec.routing.mergers;
+            if !w.spec.permissions.allow_merge
+                || !(mergers.is_empty()
+                    || mergers.contains(&a.spec.name)
+                    || mergers.contains(&a.spec.role))
             {
-                continue;
+                return Err(Error::unauthorized("unauthorized merger"));
             }
-            if let Some(allowed) = worker.spec.routing.allowed_mentions.get(&sender.spec.name)
-                && !allowed.contains(&peer.spec.name)
+            if (seal_pod && target_branch != "main")
+                || (!seal_pod && (!outputs.is_empty() || !output_files.is_empty()))
             {
-                return Err(crate::Error::unauthorized(format!(
-                    "routing policy forbids `@{}` from `{}`",
-                    peer.spec.name, sender.spec.name
-                )));
+                return Err(Error::invalid("only a main seal can publish outputs"));
             }
-            let arev = peer.meta.revision;
-            if action == MailDeliveryAction::PreemptStop {
-                peer.spec.desired = DesiredState::Stopped;
+            w.spec.check = if seal_pod && w.spec.parent_worker_id.is_none() {
+                s.nodes
+                    .iter()
+                    .find(|n| n.meta.id == w.spec.node_id && n.spec.contract.verifier.is_some())
+                    .map(|n| n.spec.contract.clone())
             } else {
-                let next_seq = peer
-                    .spec
-                    .inbox
-                    .last()
-                    .map(|m| m.seq.saturating_add(1))
-                    .unwrap_or(1);
-                peer.spec.inbox.push(MailEnvelope {
-                    seq: next_seq,
-                    from: sender.spec.name.as_str().to_owned(),
-                    summary: summary.as_str().to_owned(),
-                    memory_id: Some(mem_id.as_str().to_owned()),
-                    branch_ref: branch_ref.as_deref().map(str::to_owned),
-                    impact,
-                });
-                peer.spec.desired = DesiredState::Running;
-            }
-            self.api.update_agent_spec(
-                &self.actor(),
-                &peer.meta.id,
-                &peer.spec,
-                arev,
-                "route_mention",
-            )?;
+                None
+            };
+            w.spec.decision = None;
+            w.spec.pending_merge = Some(PendingMergeSpec {
+                request_id: r.intent_id.clone(),
+                from_agent_id,
+                source_branch,
+                target_branch,
+                expected_main_rev,
+                summary,
+                outputs,
+                output_files,
+                seal_pod,
+            });
+            patches.push(SpecPatch::Worker(w, "schedule_merge"));
         }
-        Ok(())
-    }
-
-    fn apply_expand(
-        &self,
-        worker_id: &str,
-        from_agent_id: &str,
-        children: Vec<WorkerTemplate>,
-        join_rule: JoinRule,
-    ) -> Result<()> {
-        let mut parent = self.api.get_worker(worker_id)?;
-        if !parent.spec.permissions.allow_expand {
-            return Err(crate::Error::unauthorized(
-                "pod permissions disallow expand",
-            ));
-        }
-        let mut caller = self.api.get_agent(from_agent_id)?;
-        for child in &children {
-            if !child.permissions.is_subset_of(&parent.spec.permissions) {
-                return Err(crate::Error::unauthorized(
-                    "expanded child permissions exceed parent permissions",
-                ));
-            }
-            for ca in &child.agents {
-                if !write_paths_within(&ca.write_paths, &caller.spec.write_paths) {
-                    return Err(crate::Error::unauthorized(
-                        "expanded child write_paths exceed caller write_paths",
-                    ));
-                }
-                if !host_tools_within(
-                    &ca.host_tools,
-                    &caller.spec.host_tools,
-                    parent.spec.permissions.allow_shell,
-                ) {
-                    return Err(crate::Error::unauthorized(
-                        "expanded child host_tools exceed caller host_tools",
-                    ));
-                }
-                if !child.permissions.allowed_tools.contains("*")
-                    && ca
-                        .granted_tools
-                        .iter()
-                        .any(|g| !child.permissions.allowed_tools.contains(g))
+        Mention {
+            target,
+            summary,
+            detail,
+            branch_ref,
+            impact,
+            ..
+        } => {
+            let mid = format!("mem-{}", r.intent_id);
+            patches.push(SpecPatch::Memory(MemoryEntry {
+                memory_id: mid.clone(),
+                run_id: r.run_id.clone(),
+                node_id: r.node_id.clone(),
+                worker_id: Some(w.meta.id.clone()),
+                agent_id: Some(a.meta.id.clone()),
+                branch: branch_ref.clone(),
+                tag: "mention".into(),
+                summary: detail.map_or_else(|| summary.clone(), |d| format!("{summary} — {d}")),
+                content_ref: None,
+                created_at: r.created_at.clone(),
+            }));
+            let action = classify_signal(impact);
+            if action != MailDeliveryAction::SilentIndexOnly {
+                for mut peer in s
+                    .agents_for(&w)
+                    .filter(|x| {
+                        x.meta.id != a.meta.id
+                            && matches_target(&x.meta.id, &x.spec.name, &x.spec.role, &target)
+                    })
+                    .cloned()
                 {
-                    return Err(crate::Error::unauthorized(
-                        "expanded child agent granted_tools exceed child allowed_tools",
-                    ));
+                    if w.spec
+                        .routing
+                        .allowed_mentions
+                        .get(&a.spec.name)
+                        .is_some_and(|names| !names.contains(&peer.spec.name))
+                    {
+                        return Err(Error::unauthorized("mention not permitted"));
+                    }
+                    if action == MailDeliveryAction::PreemptStop {
+                        peer.spec.desired = DesiredState::Stopped;
+                        patches.push(SpecPatch::StopContainer(peer));
+                    } else {
+                        if peer.spec.initial_input.is_none() && peer.status.sync.is_none() {
+                            peer.spec.relation = Some(mesh_policy::relation(s, c, &w, &peer));
+                            peer.spec.keep_alive = true;
+                        } else if !peer.spec.keep_alive
+                            || peer.spec.desired == DesiredState::Stopped
+                            || peer.status.phase == AgentPhase::Stopped
+                        {
+                            return Err(Error::invalid(
+                                "mention cannot reactivate a completed container",
+                            ));
+                        }
+                        let mut patch =
+                            graph_engine::wake(peer, &w, summary.clone(), None, "route_mention");
+                        if let SpecPatch::Agent(t, _) = &mut patch
+                            && let Some(m) = t.spec.inbox.last_mut()
+                        {
+                            m.memory_id = Some(mid.clone());
+                            m.from = a.spec.name.clone();
+                            m.branch_ref = branch_ref.clone();
+                            m.impact = impact;
+                        }
+                        patches.push(patch);
+                    }
                 }
             }
         }
-        validate_worker_templates(&children, &parent.spec.remaining_quota)?;
-        let mut rem = parent.spec.remaining_quota;
-        for c in &children {
-            rem = rem.deduct(&c.quota)?;
+        Expand {
+            children,
+            join_rule,
+            ..
+        } => {
+            if !w.spec.permissions.allow_expand || w.spec.awaiting_children {
+                return Err(Error::unauthorized("cannot expand"));
+            }
+            validate_worker_templates(&children, &w.spec.remaining_quota)?;
+            let instance = w
+                .meta
+                .id
+                .strip_prefix(&format!("{}:", w.spec.node_id))
+                .ok_or_else(|| Error::invalid("unscoped worker"))?;
+            let prefix = format!("{instance}:sub");
+            for mut child in children {
+                if !child.permissions.is_subset_of(&w.spec.permissions)
+                    || child.agents.iter().any(|ca| {
+                        !write_paths_within(&ca.write_paths, &a.spec.write_paths)
+                            || !host_tools_within(
+                                &ca.host_tools,
+                                &a.spec.host_tools,
+                                w.spec.permissions.allow_shell,
+                            )
+                            || (!child.permissions.allowed_tools.contains("*")
+                                && ca
+                                    .granted_tools
+                                    .iter()
+                                    .any(|g| !child.permissions.allowed_tools.contains(g)))
+                    })
+                {
+                    return Err(Error::unauthorized("child exceeds parent grants"));
+                }
+                w.spec.remaining_quota = w.spec.remaining_quota.deduct(&child.quota)?;
+                let deps = child
+                    .depends_on
+                    .iter()
+                    .map(|id| format!("{}:{prefix}:{id}", w.spec.node_id))
+                    .collect();
+                child.local_id = format!("{prefix}:{}", child.local_id);
+                let (mut cw, agents) = crate::core::api::build_pod(
+                    &r.run_id,
+                    &r.node_id,
+                    Some(w.meta.id.clone()),
+                    Some(a.meta.id.clone()),
+                    child,
+                    deps,
+                    w.spec.inputs.clone(),
+                    &w.spec.controller_id,
+                    &r.created_at,
+                );
+                if s.workers
+                    .iter()
+                    .any(|existing| existing.meta.id == cw.meta.id)
+                {
+                    return Err(Error::invalid("duplicate child id"));
+                }
+                cw.spec.epoch = w.spec.epoch;
+                patches.push(SpecPatch::Spawn(cw, agents));
+            }
+            w.spec.child_join = join_rule;
+            w.spec.awaiting_children = true;
+            patches.push(SpecPatch::Worker(w, "expand_sub_workers"));
         }
-        let prefix = format!("{}:sub", parent.spec.local_id);
-        let id_map: BTreeMap<String, String> = children
-            .iter()
-            .map(|c| {
-                let scoped = format!("{prefix}:{}", c.local_id);
-                (
-                    c.local_id.as_str().to_owned(),
-                    format!("{}:{scoped}", parent.spec.node_id),
-                )
-            })
-            .collect();
-        for mut child in children {
-            let deps = child
-                .depends_on
-                .iter()
-                .filter_map(|d| id_map.get(d).map(String::as_str).map(str::to_owned))
-                .collect();
-            child.local_id = format!("{prefix}:{}", child.local_id);
-            self.api.spawn_worker_pod(
-                &self.actor(),
-                &parent.spec.run_id,
-                &parent.spec.node_id,
-                Some(worker_id.to_owned()),
-                Some(from_agent_id.to_owned()),
-                child,
-                deps,
-                parent.spec.inputs.clone(),
-                &self.default_controller_id,
-            )?;
-        }
-        let prev = parent.meta.revision;
-        parent.spec.child_join = join_rule;
-        parent.spec.remaining_quota = rem;
-        parent.spec.awaiting_children = true;
-        self.api.update_worker_spec(
-            &self.actor(),
-            &parent.meta.id,
-            &parent.spec,
-            prev,
-            "expand_sub_workers",
-        )?;
-        let crev = caller.meta.revision;
-        caller.spec.desired = DesiredState::Stopped;
-        self.api.update_agent_spec(
-            &self.actor(),
-            &caller.meta.id,
-            &caller.spec,
-            crev,
-            "wait_for_children",
-        )?;
-        Ok(())
     }
+    Ok(patches)
 }
 
 fn write_paths_within(child_paths: &[String], parent_paths: &[String]) -> bool {

@@ -1,7 +1,7 @@
 //! CRI (Container Runtime Interface) for a single `Agent` container.
 //! Implemented by `adapter/` drivers (`pi`, `cli`, `program`).
 
-use super::entities::AgentPhase;
+use super::entities::{AgentPhase, SessionMode};
 use super::error::Result;
 use super::model::{ArtifactRef, Usage};
 use super::primitives::{AgentBootstrapBundle, MailEnvelope};
@@ -24,14 +24,24 @@ pub struct ContainerStartSpec {
     pub agent_ref: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub session_mode: SessionMode,
     pub instructions: String,
     pub worktree_path: String,
+    #[serde(default = "default_true")]
+    pub allow_shell: bool,
     #[serde(default)]
     pub host_tools: Vec<String>,
     pub granted_tools: Vec<String>,
     pub bootstrap: AgentBootstrapBundle,
     pub tool_endpoint: Option<String>,
     pub tool_token: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,4 +132,212 @@ pub trait AgentRuntime: Send + Sync {
         checkpoint: &CheckpointMeta,
     ) -> Result<ContainerHandle>;
     fn read_log(&self, agent_id: &str, offset: u64, limit: usize) -> Result<LogPage>;
+}
+
+use super::entities::ControlBrief;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleMode {
+    OneShot,
+    LongRunning {
+        auto_restart: bool,
+        restart_backoff_secs: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerState {
+    Created,
+    Running,
+    Idle,
+    Exited,
+    Stopped,
+    Failed,
+    Timeout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelationSpec {
+    pub parent: String,
+    #[serde(default)]
+    pub upstream: Vec<String>,
+    #[serde(default)]
+    pub downstream: Vec<String>,
+    #[serde(default)]
+    pub allowed_targets: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivationInput {
+    pub seq: u64,
+    pub brief: ControlBrief,
+    #[serde(default)]
+    pub artifacts: BTreeMap<String, ArtifactRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceMount {
+    pub workdir: String,
+    #[serde(default)]
+    pub volumes: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunControl {
+    pub lifecycle: LifecycleMode,
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerStart {
+    pub image: String,
+    pub input: ActivationInput,
+    pub workspace: WorkspaceMount,
+    pub relation: RelationSpec,
+    pub control: RunControl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    Completed,
+    Cancelled,
+    Timeout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerStop {
+    pub reason: StopReason,
+    pub grace_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivationOutput {
+    pub brief: ControlBrief,
+    #[serde(default)]
+    pub artifacts: BTreeMap<String, ArtifactRef>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunMetrics {
+    pub elapsed_ms: u64,
+    pub usage: Usage,
+    pub events_ref: Option<ArtifactRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerExit {
+    pub code: i32,
+    pub state: ContainerState,
+    pub reason: Option<String>,
+    pub output: ActivationOutput,
+    pub metrics: RunMetrics,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSyncState {
+    pub state: ContainerState,
+    pub session_id: Option<String>,
+    pub input_seq: u64,
+    pub last_exit: Option<ContainerExit>,
+    pub state_since_ms: i64,
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    #[test]
+    fn sync_has_five_fields_and_no_inline_logs() -> serde_json::Result<()> {
+        let mut value = serde_json::json!({
+            "state": "idle", "session_id": "keep", "input_seq": 2,
+            "last_exit": null, "state_since_ms": 123
+        });
+        let sync: AgentSyncState = serde_json::from_value(value.clone())?;
+        assert_eq!(serde_json::to_value(sync)?, value);
+        value["events_jsonl"] = "body".into();
+        assert!(serde_json::from_value::<AgentSyncState>(value).is_err());
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct AgentdQuery {
+    pub index_prefix: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub state: Option<ContainerState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentContainer {
+    /// Management-only attachment metadata. Neither field is part of Status Sync.
+    #[serde(default)]
+    pub needs_context: bool,
+    #[serde(default)]
+    pub mount_branch: Option<String>,
+    pub container_id: String,
+    pub image: String,
+    pub lifecycle: LifecycleMode,
+    pub relation: RelationSpec,
+    pub pid: Option<u32>,
+    pub pgid: Option<u32>,
+    #[serde(flatten)]
+    pub sync: AgentSyncState,
+}
+
+use super::image::{AgentImage, Layer};
+
+pub trait AgentdRuntime: Send + Sync {
+    fn put_layer(&self, layer: Layer) -> Result<String>;
+    fn put_image(&self, image: AgentImage) -> Result<String>;
+    fn query_images(&self, query: &AgentdQuery) -> Result<Vec<AgentImage>>;
+    fn start(&self, req: ContainerStart) -> Result<AgentContainer> {
+        self.start_named(&super::model::new_id("container"), req, None)
+    }
+    /// Controller-assigned IDs make a retried Start idempotent across reconnects.
+    fn start_named(
+        &self,
+        id: &str,
+        req: ContainerStart,
+        context: Option<ContainerStartSpec>,
+    ) -> Result<AgentContainer>;
+    fn send(&self, id: &str, input: ActivationInput) -> Result<u64>;
+    fn owns_service(&self, _id: &str, _endpoint: &str, _proof: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn inspect(&self, id: &str) -> Result<AgentContainer>;
+    fn ps(&self, query: &AgentdQuery) -> Result<Vec<AgentContainer>>;
+    fn stop(&self, id: &str, stop: ContainerStop) -> Result<ContainerExit>;
+    fn rm(&self, id: &str) -> Result<()>;
+}
+
+/// Legacy CRI adapters and node-local OneShot runner, provided at composition time.
+pub trait RuntimeServices: Send + Sync {
+    fn render(
+        &self,
+        spec: &ContainerStartSpec,
+        backend: &str,
+        messages: &[MailEnvelope],
+        changes: &[String],
+    ) -> String;
+    fn one_shot(
+        &self,
+        runtime: Option<&dyn AgentdRuntime>,
+        task: ScriptTask<'_>,
+    ) -> Result<Option<String>>;
+}
+pub struct ScriptTask<'a> {
+    pub id: &'a str,
+    pub parent: &'a str,
+    pub workspace: &'a std::path::Path,
+    pub path: &'a str,
+    pub source: Option<Vec<u8>>,
+    pub timeout: u64,
 }

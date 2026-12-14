@@ -9,11 +9,12 @@ pub mod mcp;
 pub mod packages;
 
 use crate::core::client::CoreClient;
-use crate::core::protocol::entities::DesiredRunState;
+use crate::core::protocol::entities::{DesiredRunState, WorkloadKind};
+use crate::core::server::CreateRunRequest;
 use crate::teacher::TeacherDaemon;
-use bootstrap::{BootstrapConfig, launch_system};
+use bootstrap::BootstrapConfig;
 use packages::{
-    RuntimeProfile, compile_with_profile, export_run_outputs, install_package_from_path,
+    RuntimeProfile, compile_with_profile_and_effort, export_run_outputs, install_package_from_path,
     install_package_from_run, list_packages, resolve_package_ref,
 };
 use std::collections::BTreeMap;
@@ -42,6 +43,13 @@ pub fn run(argv: &[String]) -> i32 {
         "agent-mcp" => run_agent_mcp(),
         "agent-tool" => run_agent_tool(&argv[1..]),
         "serve" => run_serve(&argv[1..]),
+        "agentd" | "volume" | "daemon" | "gates" => match run_local(cmd, &argv[1..]) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{cmd}: {e}");
+                1
+            }
+        },
         "health" => run_health(&argv[1..]),
         "packages" => run_packages(&argv[1..]),
         "package-install" => run_package_install(&argv[1..]),
@@ -61,17 +69,22 @@ fn print_usage() {
     println!(
         "agentgenome {VERSION}\n\
          usage:\n  \
+           agentgenome install|uninstall --client agy|gemini|codex|qoder|claude --mcp-only\n  \
            agentgenome install [--client qoder|claude|codex|pi|all] [--config-root DIR] [--data-dir DIR]\n  \
            agentgenome uninstall [--client qoder|claude|codex|pi|all] [--config-root DIR]\n  \
            agentgenome up [--data-dir DIR]\n  \
            agentgenome stop [--data-dir DIR]\n  \
            agentgenome mcp [--data-dir DIR]\n  \
+           agentgenome agentd serve|ps|images [--data-dir DIR] [--index-prefix INDEX] [--tag TAG]\n  \
+           agentgenome daemon apply PKG [--volume NAME] [--service-endpoint URL] | daemon ls | daemon stop ID\n  \
+           agentgenome gates RUN_ID [--approve NODE_ID]\n  \
+           agentgenome volume bind NAME DIR [--mode ro|rw] | volume ls\n  \
            agentgenome serve [--data-dir DIR] [--bind ADDR] [--token TOKEN]\n  \
            agentgenome health [--endpoint URL]\n  \
            agentgenome packages [--data-dir DIR]\n  \
            agentgenome package-install [<DIR_OR_TAR> | --from-run RUN_ID] [--output-key KEY] [--data-dir DIR]\n  \
-           agentgenome compile [<PKG_NAME_OR_DIR>] [--backend B] [--model M] [--data-dir DIR]\n  \
-           agentgenome draft [<PKG_NAME_OR_DIR>] [--endpoint URL] [--token TOKEN] [--backend B] [--model M]\n  \
+           agentgenome compile [<PKG_NAME_OR_DIR>] [--json] [--backend B] [--model M] [--reasoning-effort E] [--data-dir DIR]\n  \
+           agentgenome draft [<PKG_NAME_OR_DIR>] [--endpoint URL] [--token TOKEN] [--backend B] [--model M] [--reasoning-effort E]\n  \
            agentgenome apply <RUN_ID> [--endpoint URL] [--token TOKEN] [--input KEY=FILE ...]\n  \
            agentgenome export <RUN_ID> --out <DIR> [--endpoint URL] [--token TOKEN]\n  \
            agentgenome teacher-prepare --endpoint URL --token TOKEN [--workspace DIR]"
@@ -92,7 +105,7 @@ fn positional_first(args: &[String]) -> Option<&str> {
             continue;
         }
         if a.starts_with("--") {
-            skip = true;
+            skip = a != "--json";
             continue;
         }
         return Some(a.as_str());
@@ -207,14 +220,64 @@ fn run_compile(args: &[String]) -> i32 {
     let profile = RuntimeProfile::load(&home);
     let backend = flag_value(args, "--backend");
     let model = flag_value(args, "--model");
-    match compile_with_profile(&pkg_path, backend, model, &profile) {
+    let effort = flag_value(args, "--reasoning-effort");
+    match compile_with_profile_and_effort(&pkg_path, backend, model, effort, &profile) {
+        Ok(pkg) if args.iter().any(|a| a == "--json") => {
+            use crate::core::protocol::image::EntrySpec;
+            use serde_json::json;
+
+            // Expose resolved bindings without serializing prompts, argv or blob contents.
+            let nodes: Vec<_> = pkg
+                .graph
+                .nodes
+                .iter()
+                .map(|node| {
+                    json!({
+                        "id": node.name,
+                        "gate": node.start_gate.is_some(),
+                        "verifier": node.contract.verifier,
+                        "required_outputs": node.contract.required_outputs,
+                    })
+                })
+                .collect();
+            let agents: Vec<_> = pkg.graph.images.iter().map(|bound| {
+                let image = &bound.image;
+                let (kind, scripts) = match &image.entry {
+                    EntrySpec::Llm { .. } => ("llm", Vec::new()),
+                    EntrySpec::Script { command } => {
+                        let targets = pkg.graph.nodes.iter()
+                            .filter(|n| n.name == bound.node)
+                            .flat_map(|n| &n.workers)
+                            .filter(|w| w.local_id == bound.worker)
+                            .flat_map(|w| &w.mounts)
+                            .filter(|(path, _)| command.contains(path))
+                            .map(|(path, artifact)| json!({"path": path, "sha256": artifact.sha256}))
+                            .collect();
+                        ("script", targets)
+                    }
+                };
+                json!({
+                    "node": bound.node, "worker": bound.worker,
+                    "name": image.name, "index": image.index, "kind": kind,
+                    "scripts": scripts, "inputs": image.inputs, "outputs": image.outputs,
+                })
+            }).collect();
+            println!(
+                "{}",
+                json!({
+                    "name": pkg.name, "version": pkg.version, "nodes": nodes, "agents": agents,
+                })
+            );
+            0
+        }
         Ok(pkg) => {
             println!(
-                "compiled `{}` v{} (backend={}, model={}, nodes={}, mounts={})",
+                "compiled `{}` v{} (backend={}, model={}, effort={}, nodes={}, mounts={})",
                 pkg.name,
                 pkg.version,
                 pkg.backend,
                 pkg.model,
+                pkg.reasoning_effort.as_deref().unwrap_or("-"),
                 pkg.graph.nodes.len(),
                 pkg.blobs.len()
             );
@@ -231,7 +294,15 @@ fn run_install(args: &[String]) -> i32 {
     let client = flag_value(args, "--client");
     let cfg_root = flag_value(args, "--config-root").map(Path::new);
     let data_dir = flag_value(args, "--data-dir").map(Path::new);
-    match install::run_install_cmd(client, cfg_root, data_dir) {
+    match if args.iter().any(|x| x == "--mcp-only") {
+        if args.iter().filter(|x| x.as_str() == "--client").count() != 1 {
+            eprintln!("--mcp-only requires exactly one --client");
+            return 1;
+        }
+        install::mcp_only(client, cfg_root, data_dir, false)
+    } else {
+        install::run_install_cmd(client, cfg_root, data_dir)
+    } {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("install failed: {e}");
@@ -243,7 +314,15 @@ fn run_install(args: &[String]) -> i32 {
 fn run_uninstall(args: &[String]) -> i32 {
     let client = flag_value(args, "--client");
     let cfg_root = flag_value(args, "--config-root").map(Path::new);
-    match install::run_uninstall_cmd(client, cfg_root) {
+    match if args.iter().any(|x| x == "--mcp-only") {
+        if args.iter().filter(|x| x.as_str() == "--client").count() != 1 {
+            eprintln!("--mcp-only requires exactly one --client");
+            return 1;
+        }
+        install::mcp_only(client, cfg_root, None, true)
+    } else {
+        install::run_uninstall_cmd(client, cfg_root)
+    } {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("uninstall failed: {e}");
@@ -394,6 +473,7 @@ fn run_draft(args: &[String]) -> i32 {
     let explicit_data_dir = flag_value(args, "--data-dir").map(PathBuf::from);
     let backend = flag_value(args, "--backend");
     let model = flag_value(args, "--model");
+    let effort = flag_value(args, "--reasoning-effort");
     let Ok(home) = daemon::resolve_home(explicit_data_dir.as_deref()) else {
         return 1;
     };
@@ -405,7 +485,7 @@ fn run_draft(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let pkg = match compile_with_profile(&pkg_path, backend, model, &profile) {
+    let pkg = match compile_with_profile_and_effort(&pkg_path, backend, model, effort, &profile) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("compile failed: {e}");
@@ -448,8 +528,24 @@ fn run_draft(args: &[String]) -> i32 {
             }
         }
         let req_id = format!("draft-{}-{}", pkg.name, uuid::Uuid::new_v4().simple());
+        let policy = match packages::policy(&pkg_path) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
         match client
-            .create_draft_run(pkg.graph, seed_inputs, &req_id)
+            .submit_workload(
+                CreateRunRequest {
+                    graph: pkg.graph,
+                    inputs: seed_inputs,
+                    draft: true,
+                    request_id: req_id,
+                },
+                WorkloadKind::Run,
+                policy,
+            )
             .await
         {
             Ok(run) => {
@@ -602,6 +698,38 @@ fn run_export(args: &[String]) -> i32 {
     })
 }
 
+fn run_agentd(args: &[String]) -> crate::Result<()> {
+    if args.first().is_some_and(|arg| arg == "__exec") {
+        return bootstrap::exec_turn(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "__supervise") {
+        return bootstrap::supervise_turn(&args[1..]);
+    }
+    use crate::core::protocol::cri::{AgentdQuery, AgentdRuntime};
+    let home = daemon::resolve_home(flag_value(args, "--data-dir").map(Path::new))?;
+    let client = bootstrap::agentd_client(&home, "observer");
+    let query = AgentdQuery {
+        index_prefix: flag_value(args, "--index-prefix").map(str::to_owned),
+        tags: args
+            .windows(2)
+            .filter(|pair| pair[0] == "--tag")
+            .map(|pair| pair[1].clone())
+            .collect(),
+        ..Default::default()
+    };
+    let json = match args.first().map(String::as_str) {
+        Some("serve") => return bootstrap::serve_agentd(&home),
+        Some("ps") => serde_json::to_string(&client.ps(&query)?),
+        Some("images") => serde_json::to_string(&client.query_images(&query)?),
+        _ => return Err(crate::Error::invalid("expected agentd serve, ps or images")),
+    };
+    println!(
+        "{}",
+        json.map_err(|e| crate::Error::internal(e.to_string()))?
+    );
+    Ok(())
+}
+
 fn run_serve(args: &[String]) -> i32 {
     let data_dir = flag_value(args, "--data-dir")
         .map(PathBuf::from)
@@ -619,12 +747,24 @@ fn run_serve(args: &[String]) -> i32 {
         return 1;
     };
     rt.block_on(async move {
-        let sys = match launch_system(BootstrapConfig {
-            data_dir,
-            bind_addr,
-            publisher_token: token,
-            extra_runtimes: BTreeMap::new(),
-        })
+        let root = if args.iter().any(|s| s == "--managed") && data_dir.ends_with("data") {
+            data_dir.parent().unwrap_or(&data_dir).to_owned()
+        } else {
+            data_dir.clone()
+        };
+        if let Err(e) = daemon::ensure_agentd(&root).await {
+            eprintln!("runtime startup failed: {e}");
+            return 1;
+        }
+        let sys = match bootstrap::launch_with_runtime(
+            BootstrapConfig {
+                data_dir,
+                bind_addr,
+                publisher_token: token,
+                extra_runtimes: BTreeMap::new(),
+            },
+            &root,
+        )
         .await
         {
             Ok(s) => s,
@@ -689,4 +829,130 @@ fn run_teacher_prepare(args: &[String]) -> i32 {
             }
         }
     })
+}
+
+fn run_volume(args: &[String]) -> crate::Result<()> {
+    let home = daemon::resolve_home(flag_value(args, "--data-dir").map(Path::new))?;
+    match args.first().map(String::as_str) {
+        Some("bind") if args.len() >= 3 => daemon::bind_volume(
+            &home,
+            &args[1],
+            Path::new(&args[2]),
+            flag_value(args, "--mode").unwrap_or("ro"),
+        )?,
+        Some("ls") => {}
+        _ => {
+            return Err(crate::Error::invalid(
+                "expected volume bind NAME DIR [--mode ro|rw] or volume ls",
+            ));
+        }
+    }
+    println!("{}", serde_json::json!(daemon::bindings(&home)?));
+    Ok(())
+}
+
+fn run_local(cmd: &str, args: &[String]) -> crate::Result<()> {
+    use crate::Error;
+    use serde_json::json;
+    match cmd {
+        "agentd" => return run_agentd(args),
+        "volume" => return run_volume(args),
+        _ => {}
+    }
+    let home = daemon::resolve_home(flag_value(args, "--data-dir").map(Path::new))?;
+    let rt = build_runtime().ok_or_else(|| Error::internal("tokio unavailable"))?;
+    let value = rt.block_on(async {
+        let client = daemon::ensure_daemon(flag_value(args, "--data-dir").map(Path::new))
+            .await?
+            .client;
+        if cmd == "gates" {
+            let run =
+                positional_first(args).ok_or_else(|| Error::invalid("expected gates RUN_ID"))?;
+            let trace = client.get_run_trace(run).await?;
+            let gates = &trace["pending_gates"];
+            if let Some(id) = flag_value(args, "--approve") {
+                let gate = gates
+                    .as_array()
+                    .and_then(|gs| gs.iter().find(|g| g["node_id"] == id))
+                    .ok_or_else(|| Error::invalid("gate not pending in this run tree"))?;
+                let revision = gate["revision"]
+                    .as_u64()
+                    .ok_or_else(|| Error::invalid("missing gate revision"))?;
+                return Ok(json!(client.approve_gate(id, revision).await?));
+            }
+            return Ok(gates.clone());
+        }
+        match args.first().map(String::as_str) {
+            Some("ls") => Ok(json!(client.list_daemons().await?)),
+            Some("apply") if args.len() > 1 => {
+                let dir = resolve_package_ref(&home, Some(&args[1]))?;
+                let pkg =
+                    packages::compile_with_profile(&dir, None, None, &RuntimeProfile::load(&home))?;
+                let mut policy = packages::policy(&dir)?;
+                for pair in args.windows(2).filter(|p| p[0] == "--volume") {
+                    if !policy.volumes.contains(&pair[1]) {
+                        policy.volumes.push(pair[1].clone());
+                    }
+                }
+                if args.iter().any(|a| a=="--service-endpoint") {
+                    let endpoint=flag_value(args, "--service-endpoint").ok_or_else(||Error::invalid("missing --service-endpoint URL"))?;
+                    if args.iter().filter(|a| *a=="--service-endpoint").count() != 1
+                        || policy.endpoint.as_deref().is_some_and(|declared| declared != endpoint) {
+                        return Err(Error::invalid("conflicting --service-endpoint and spec.policy.endpoint; redeploy with one address"));
+                    }
+                    policy.endpoint = Some(endpoint.into());
+                }
+                policy.validate()?;
+                let bound = daemon::bindings(&home)?;
+                if policy.volumes.iter().any(|v| !bound.contains_key(v)) {
+                    return Err(Error::invalid("unbound volume"));
+                }
+                for (_, blob) in pkg.blobs {
+                    client
+                        .put_artifact(&blob, "application/octet-stream")
+                        .await?;
+                }
+                let run = client
+                    .submit_workload(
+                        CreateRunRequest {
+                            graph: pkg.graph,
+                            inputs: Default::default(),
+                            draft: false,
+                            request_id: uuid::Uuid::new_v4().to_string(),
+                        },
+                        WorkloadKind::Daemon,
+                        policy,
+                    )
+                    .await?;
+                Ok(json!({"run_id":run.meta.id,"package":pkg.name}))
+            }
+            Some("stop") if args.len() > 1 => {
+                let id = &args[1];
+                let run = client.get_run(id).await?;
+                if run.spec.workload_kind != WorkloadKind::Daemon {
+                    return Err(Error::invalid("not a daemon"));
+                }
+                if !run.status.phase.is_terminal() && run.spec.desired != DesiredRunState::Cancelled
+                {
+                    client
+                        .set_run_desired(id, DesiredRunState::Cancelled, run.meta.revision)
+                        .await?;
+                }
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                loop {
+                    let state = client.get_run(id).await?;
+                    if state.status.phase.is_terminal() {
+                        break Ok(json!({"run_id":id,"phase":state.status.phase}));
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(Error::internal("stop pending"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+            }
+            _ => Err(Error::invalid("expected daemon apply PKG, ls or stop ID")),
+        }
+    })?;
+    println!("{value}");
+    Ok(())
 }

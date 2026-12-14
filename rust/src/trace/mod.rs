@@ -8,7 +8,7 @@ pub mod live_model;
 use crate::core::api::CoreApi;
 use crate::core::protocol::entities::{Agent, Node, Run, Worker};
 use crate::core::protocol::model::{Actor, ArtifactRef};
-use crate::core::protocol::ports::TraceObserver;
+use crate::core::protocol::ports::{ArtifactStore, TraceObserver};
 use crate::core::protocol::primitives::{DomainEvent, MemoryQuery};
 use crate::core::protocol::{Error, Result};
 use axum::extract::{Path as AxumPath, Query, State};
@@ -22,6 +22,8 @@ use live_model::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,8 +41,46 @@ pub struct NodeTraceView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunTraceProjection {
     pub run: Run,
+    #[serde(default)]
+    pub children: Vec<live_model::LiveRunSummary>,
+    #[serde(default)]
+    pub pending_gates: Vec<GateNotice>,
     pub nodes: Vec<NodeTraceView>,
     pub recent_events: Vec<DomainEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GateNotice {
+    pub run_id: String,
+    pub node_id: String,
+    pub revision: u64,
+    pub prompt: String,
+}
+
+fn pending_gates(run: &Run, nodes: &[Node]) -> Vec<GateNotice> {
+    use crate::core::protocol::entities::{BriefStatus, DesiredRunState};
+    if run.status.phase.is_terminal() || run.spec.desired != DesiredRunState::Running {
+        return vec![];
+    }
+    nodes
+        .iter()
+        .filter(|n| CoreApi::gate_ready(run, n, nodes))
+        .filter_map(|n| {
+            let prompt = n
+                .status
+                .brief
+                .as_ref()
+                .filter(|b| b.status == BriefStatus::Blocked)
+                .map(|b| b.summary.clone())
+                .or_else(|| n.spec.start_gate.as_ref().map(|g| g.prompt.clone()))?;
+            Some(GateNotice {
+                run_id: run.meta.id.clone(),
+                node_id: n.meta.id.clone(),
+                revision: n.meta.revision,
+                prompt,
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -51,16 +91,38 @@ pub struct RunsListQuery {
 #[derive(Clone)]
 pub struct TraceService {
     api: Arc<CoreApi>,
+    data: Option<(PathBuf, Arc<dyn ArtifactStore>)>,
 }
 
 impl TraceService {
     pub fn new(api: Arc<CoreApi>) -> Self {
-        Self { api }
+        Self { api, data: None }
+    }
+    pub fn with_data(mut self, dir: PathBuf, store: Arc<dyn ArtifactStore>) -> Self {
+        self.data = Some((dir, store));
+        self
     }
 
     pub fn project_run(&self, run_id: &str) -> Result<RunTraceProjection> {
         let run = self.api.get_run(run_id)?;
         let nodes = self.api.list_nodes(run_id)?;
+        let mut pending_gates = pending_gates(&run, &nodes);
+        let mut children = vec![];
+        let mut tree: BTreeMap<String, Vec<Run>> = BTreeMap::new();
+        for child in self.api.list_runs(usize::MAX)? {
+            if let Some(id) = &child.spec.parent_run_id {
+                tree.entry(id.clone()).or_default().push(child);
+            }
+        }
+        let mut queue = vec![run_id.to_owned()];
+        while let Some(id) = queue.pop() {
+            for child in tree.remove(&id).unwrap_or_default() {
+                let ns = self.api.list_nodes(&child.meta.id)?;
+                pending_gates.extend(self::pending_gates(&child, &ns));
+                queue.push(child.meta.id.clone());
+                children.push(summarize_run(&child, &ns));
+            }
+        }
         let workers = self.api.list_workers_by_run(run_id)?;
         let mut by_node: BTreeMap<String, Vec<Worker>> = BTreeMap::new();
         for w in workers {
@@ -85,6 +147,8 @@ impl TraceService {
         let recent_events = self.api.recent_run_events(run_id, 200)?;
         Ok(RunTraceProjection {
             run,
+            children,
+            pending_gates,
             nodes: node_views,
             recent_events,
         })
@@ -108,6 +172,9 @@ impl TraceService {
         let actor = Actor::publisher("trace-ro");
         let mut refs: BTreeMap<&str, &ArtifactRef> = BTreeMap::new();
         for nv in &proj.nodes {
+            if let Some(ref vref) = nv.node.spec.contract.verifier_ref {
+                refs.insert(vref.id.as_str(), vref);
+            }
             for tpl in &nv.node.spec.root_workers {
                 for art in tpl.mounts.values() {
                     refs.insert(art.id.as_str(), art);
@@ -160,6 +227,8 @@ impl TraceService {
             .route("/trace/live.css", get(live_css))
             .route("/trace/live.mjs", get(live_mjs))
             .route("/trace/view/runs", get(view_runs))
+            .route("/trace/view/agents/{id}/events", get(view_events))
+            .route("/trace/view/nodes/{id}/body", get(view_body))
             .route("/trace/view/runs/{run_id}", get(view_run_projection))
             .route("/trace/view/runs/{run_id}/trace", get(view_run_live_trace))
             .with_state(self)
@@ -273,4 +342,136 @@ async fn view_run_live_trace(
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct CursorQuery {
+    #[serde(default)]
+    cursor: u64,
+}
+#[derive(Deserialize)]
+struct BodyQuery {
+    key: String,
+    version: Option<String>,
+}
+
+impl TraceService {
+    fn events(&self, id: &str, cursor: u64) -> Result<serde_json::Value> {
+        use std::os::unix::fs::OpenOptionsExt;
+        if id.is_empty()
+            || matches!(id, "." | "..")
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-.:".contains(&c))
+        {
+            return Err(Error::invalid("invalid agent id"));
+        }
+        let agent = self.api.get_agent(id)?;
+        let (root, store) = self
+            .data
+            .as_ref()
+            .ok_or_else(|| Error::not_found("data plane"))?;
+        let path = root.join("agentd/containers").join(id).join("events.jsonl");
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(file) => {
+                use std::os::fd::AsRawFd;
+                let meta = file.metadata()?;
+                if !meta.is_file()
+                    || std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))? != path
+                {
+                    return Err(Error::invalid("invalid events file"));
+                }
+                event_page(file, meta.len(), cursor, "live")
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let events = agent
+                    .status
+                    .sync
+                    .as_ref()
+                    .and_then(|s| s.last_exit.as_ref())
+                    .and_then(|exit| exit.metrics.events_ref.as_ref())
+                    .ok_or_else(|| Error::not_found("events"))?;
+                event_page(
+                    std::io::Cursor::new(store.get(events)?),
+                    events.size,
+                    cursor,
+                    "archive",
+                )
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn body(&self, id: &str, key: &str, version: Option<&str>) -> Result<serde_json::Value> {
+        let (_, store) = self
+            .data
+            .as_ref()
+            .ok_or_else(|| Error::not_found("data plane"))?;
+        let node = self.api.get_node(id)?;
+        let projection = self.project_run(&node.spec.run_id)?;
+        if let Some(view) = projection.nodes.iter().find(|n| n.node.meta.id == id)
+            && let Some(brief) = live_model::current_brief(view)
+            && let Some(art) = live_model::resolve_ref(&projection, view, brief, key)
+            && version.is_none_or(|v| v == art.sha256)
+        {
+            let text = String::from_utf8(store.get(&art)?)
+                .map_err(|_| Error::invalid("not a text artifact"))?;
+            return Ok(serde_json::json!({"text":text}));
+        }
+        Err(Error::not_found("brief reference"))
+    }
+}
+
+fn event_page(
+    mut f: impl Read + Seek,
+    len: u64,
+    cursor: u64,
+    source: &str,
+) -> Result<serde_json::Value> {
+    if cursor > len {
+        return Err(Error::invalid("cursor beyond end of log"));
+    }
+    f.seek(SeekFrom::Start(cursor))?;
+    let mut buf = Vec::new();
+    f.take((len - cursor).min(65536)).read_to_end(&mut buf)?;
+    if let Err(e) = std::str::from_utf8(&buf) {
+        if e.error_len().is_some() {
+            return Err(Error::invalid("invalid event cursor"));
+        }
+        buf.truncate(e.valid_up_to());
+    }
+    let text = String::from_utf8(buf).map_err(|_| Error::invalid("invalid event stream"))?;
+    Ok(serde_json::json!({"next":cursor+text.len() as u64,"text":text,"source":source}))
+}
+
+async fn read_data(read: impl FnOnce() -> Result<serde_json::Value> + Send + 'static) -> Response {
+    let result = tokio::task::spawn_blocking(read)
+        .await
+        .map_err(|e| Error::internal(e.to_string()))
+        .and_then(|r| r);
+    let (status, body) = match result {
+        Ok(v) => (StatusCode::OK, serde_json::json!({"ok":true,"result":v})),
+        Err(e) => (
+            StatusCode::from_u16(e.code.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            serde_json::json!({"ok":false,"message":e.message}),
+        ),
+    };
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+async fn view_events(
+    State(svc): State<Arc<TraceService>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<CursorQuery>,
+) -> Response {
+    read_data(move || svc.events(&id, q.cursor)).await
+}
+async fn view_body(
+    State(svc): State<Arc<TraceService>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<BodyQuery>,
+) -> Response {
+    read_data(move || svc.body(&id, &q.key, q.version.as_deref())).await
 }

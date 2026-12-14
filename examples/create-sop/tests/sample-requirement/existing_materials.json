@@ -2,7 +2,35 @@
   "deterministic_scripts": [
     "scripts/scan_stale_logs.py"
   ],
-  "sample_inputs": [
-    "fixtures/log_index_sample.json"
-  ]
+  "embedded_script_contents": {
+    "scripts/scan_stale_logs.py": "import json\nfrom pathlib import Path\n\nlogs = json.loads(Path(\"inputs/log_index\").read_text())\ncandidates = [item for item in logs\n              if item[\"age_days\"] > 14 and item[\"name\"].endswith(\".gz\")\n              and not item[\"last_failed_build\"]]\nplan = {\"candidates\": sorted(item[\"name\"] for item in candidates),\n        \"bytes\": sum(item[\"bytes\"] for item in candidates)}\nPath(\"out\").mkdir(exist_ok=True)\nPath(\"out/plan.json\").write_text(json.dumps(plan, sort_keys=True))\n"
+  },
+  "sample_inputs": {
+    "log_index": [
+      {
+        "name": "build-01.gz",
+        "age_days": 15,
+        "bytes": 1024,
+        "last_failed_build": false
+      },
+      {
+        "name": "build-02.gz",
+        "age_days": 14,
+        "bytes": 512,
+        "last_failed_build": false
+      },
+      {
+        "name": "build-03.gz",
+        "age_days": 31,
+        "bytes": 256,
+        "last_failed_build": true
+      },
+      {
+        "name": "build-04.log",
+        "age_days": 28,
+        "bytes": 256,
+        "last_failed_build": false
+      }
+    ]
+  }
 }

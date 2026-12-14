@@ -16,6 +16,13 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "tool", rename_all = "snake_case")]
 pub enum AgentToolCall {
+    InvokeSop {
+        package: String,
+        #[serde(default)]
+        inputs: BTreeMap<String, String>,
+        #[serde(default)]
+        wait: bool,
+    },
     QueryMemory {
         node_id: Option<String>,
         worker_id: Option<String>,
@@ -70,6 +77,7 @@ pub enum AgentToolCall {
 impl AgentToolCall {
     pub fn tool_name(&self) -> &'static str {
         match self {
+            Self::InvokeSop { .. } => "invoke_sop",
             Self::QueryMemory { .. } => "query_memory",
             Self::PutMemory { .. } => "put_memory",
             Self::PutArtifact { .. } => "put_artifact",
@@ -85,6 +93,7 @@ impl AgentToolCall {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentToolOutput {
+    ChildRun { run_id: String, wait: bool },
     Memories { items: Vec<MemoryEntry> },
     MemorySaved { entry: MemoryEntry },
     ArtifactSaved { artifact: ArtifactRef },
@@ -92,16 +101,35 @@ pub enum AgentToolOutput {
     IntentSubmitted { record: IntentRecord },
 }
 
+type InstalledSop =
+    dyn Fn(&str) -> Result<crate::core::protocol::compiler::CompiledPackage> + Send + Sync;
 pub struct AgentToolGateway {
+    installed: Option<Arc<InstalledSop>>,
     api: Arc<CoreApi>,
 }
 
 impl AgentToolGateway {
     pub fn new(api: Arc<CoreApi>) -> Self {
-        Self { api }
+        Self {
+            api,
+            installed: None,
+        }
+    }
+    pub fn with_registry(mut self, load: Arc<InstalledSop>) -> Self {
+        self.installed = Some(load);
+        self
     }
 
     pub fn execute(&self, actor: &Actor, call: AgentToolCall) -> Result<AgentToolOutput> {
+        self.execute_turn(actor, call, None)
+    }
+
+    pub(crate) fn execute_turn(
+        &self,
+        actor: &Actor,
+        call: AgentToolCall,
+        turn: Option<u64>,
+    ) -> Result<AgentToolOutput> {
         let name = call.tool_name();
         let detail = summarize_tool_call(&call);
         let run_id = actor
@@ -139,6 +167,107 @@ impl AgentToolGateway {
                 return Err(Error::unauthorized(
                     "actor run/worker/agent hierarchy mismatch",
                 ));
+            }
+            if let AgentToolCall::InvokeSop {
+                package,
+                inputs,
+                wait,
+            } = call
+            {
+                use crate::core::protocol::entities::{
+                    DesiredRunState, DesiredState, WorkloadKind, default_scheduler, valid_sop_name,
+                };
+                let turn_seq = turn
+                    .filter(|seq| {
+                        *seq > 0
+                            && agent
+                                .spec
+                                .pending_input
+                                .as_ref()
+                                .is_some_and(|p| p.seq == *seq)
+                    })
+                    .ok_or_else(|| Error::unauthorized("missing or superseded sidecar turn"))?;
+                let target = format!("invoke_sop:{package}");
+                if !valid_sop_name(&package)
+                    || agent.spec.run_id != run_id
+                    || agent.spec.desired != DesiredState::Running
+                    || worker.spec.desired != DesiredState::Running
+                    || worker.status.phase.is_terminal()
+                    || !worker.spec.permissions.allowed_tools.contains(&target)
+                    || !agent.spec.granted_tools.contains(&target)
+                    || !agent
+                        .spec
+                        .relation
+                        .as_ref()
+                        .is_some_and(|r| r.allowed_targets.contains(&target))
+                {
+                    return Err(Error::unauthorized(
+                        "invoke_sop requires a live, explicitly authorized target",
+                    ));
+                }
+                let parent = self.api.get_run(run_id)?;
+                if parent.spec.desired != DesiredRunState::Running
+                    || parent.status.phase.is_terminal()
+                {
+                    return Err(Error::unauthorized("inactive parent"));
+                }
+                let mut ancestor = parent;
+                loop {
+                    if ancestor.spec.graph_name == package {
+                        return Err(Error::invalid("recursive invoke_sop"));
+                    }
+                    let Some(id) = ancestor.spec.parent_run_id else {
+                        break;
+                    };
+                    ancestor = self.api.get_run(&id)?;
+                }
+                let load = self
+                    .installed
+                    .as_ref()
+                    .ok_or_else(|| Error::not_found("SOP registry"))?;
+                let pkg = load(&package)?;
+                if pkg.name != package
+                    || pkg.declared_inputs.len() != inputs.len()
+                    || !pkg.declared_inputs.iter().all(|k| inputs.contains_key(k))
+                {
+                    return Err(Error::invalid("package name or inputs do not match"));
+                }
+                for (_, bytes) in pkg.blobs {
+                    self.api
+                        .put_artifact(actor, &bytes, "application/octet-stream")?;
+                }
+                let mut contents = BTreeMap::new();
+                for (key, text) in inputs {
+                    contents.insert(
+                        key,
+                        self.api
+                            .put_artifact(actor, text.as_bytes(), "text/plain")?,
+                    );
+                }
+                // Parent and wake target are inserted with the Run. Never inherit host access.
+                let child = self.api.submit(
+                    &Actor::scheduler("invoke_sop"),
+                    pkg.graph,
+                    contents,
+                    DesiredRunState::Draft,
+                    &new_id("invoke"),
+                    WorkloadKind::Run,
+                    default_scheduler(),
+                    crate::core::api::Submission {
+                        invocation: Some(crate::core::protocol::entities::Invocation {
+                            worker_id: worker_id.into(),
+                            agent_id: agent_id.into(),
+                            turn_seq,
+                        }),
+                        policy: Default::default(),
+                        parent_run_id: Some(run_id.into()),
+                        waiting_agent_id: wait.then(|| agent_id.into()),
+                    },
+                )?;
+                return Ok(AgentToolOutput::ChildRun {
+                    run_id: child.meta.id,
+                    wait,
+                });
             }
             let pod_allows = worker.spec.permissions.allowed_tools.contains("*")
                 || worker.spec.permissions.allowed_tools.contains(name);
@@ -347,6 +476,7 @@ impl AgentToolGateway {
 
 fn summarize_tool_call(call: &AgentToolCall) -> String {
     match call {
+        AgentToolCall::InvokeSop { package, wait, .. } => format!("package={package} wait={wait}"),
         AgentToolCall::Diff { base_ref, head_ref } => format!("{base_ref}..{head_ref}"),
         AgentToolCall::QueryMemory { tag, keyword, .. } => {
             format!("tag={:?} kw={:?}", tag, keyword)
@@ -382,6 +512,7 @@ fn summarize_tool_call(call: &AgentToolCall) -> String {
 
 fn summarize_tool_output(out: &AgentToolOutput) -> String {
     match out {
+        AgentToolOutput::ChildRun { run_id, .. } => run_id.clone(),
         AgentToolOutput::Memories { items } => format!("{} memories", items.len()),
         AgentToolOutput::MemorySaved { entry } => entry.memory_id.clone(),
         AgentToolOutput::ArtifactSaved { artifact } => artifact.id.clone(),

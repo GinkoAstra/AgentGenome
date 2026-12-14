@@ -4,10 +4,11 @@
 
 use super::entities::{
     AgentTemplate, HumanGateSpec, InputSource, JoinRule, OutputBinding, PodRoutingPolicy,
-    StepContract, WorkerTemplate,
+    SessionMode, StepContract, WorkerTemplate,
 };
 use super::error::{Error, Result};
-use super::graph::{GraphDefinition, NodeDefinition};
+use super::graph::{GraphDefinition, NodeDefinition, RouteEdge};
+use super::image::{AgentImage, BoundImage, EntrySpec, IoEntry, Layer, RuntimeSpec, sandbox_path};
 use super::model::{ArtifactRef, PermissionSet, Quota};
 use super::yaml_lite::{parse_yaml_doc, split_frontmatter};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,8 @@ pub struct CompiledPackage {
     pub description: String,
     pub backend: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     pub has_pinned_runtime: bool,
     pub require_exact_model: bool,
     pub declared_inputs: Vec<String>,
@@ -65,6 +68,9 @@ struct RawGenomeSpec {
     max_parallel_pods: usize,
     #[serde(default)]
     io: RawGenomeIo,
+    #[serde(default)]
+    layers: Vec<LayerRef>,
+    edges: Option<Vec<RouteEdge>>,
     nodes: Vec<RawNode>,
 }
 
@@ -79,6 +85,8 @@ struct RawRuntime {
     backend: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default, alias = "reasoning_effort")]
+    reasoning_effort: Option<String>,
     #[serde(default)]
     require_exact_model: Option<bool>,
 }
@@ -214,6 +222,8 @@ struct RawWorker {
     mounts: Vec<RawMount>,
     #[serde(default)]
     routing: RawRouting,
+    #[serde(default)]
+    layers: Vec<LayerRef>,
     agents: Vec<RawAgentBinding>,
 }
 
@@ -252,8 +262,18 @@ struct RawRouting {
 struct RawAgentBinding {
     name: String,
     #[serde(default)]
+    primitives: Vec<String>,
+    #[serde(default)]
     alias: Option<String>,
-    #[serde(rename = "ref")]
+    entry: Option<RawEntry>,
+    inputs: Option<Vec<IoEntry>>,
+    outputs: Option<Vec<IoEntry>>,
+    index: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    layers: Vec<LayerRef>,
+    #[serde(default, rename = "ref")]
     agent_file: String,
     #[serde(default = "default_main")]
     mount_branch: String,
@@ -261,6 +281,10 @@ struct RawAgentBinding {
     backend_override: Option<String>,
     #[serde(default)]
     model_override: Option<String>,
+    #[serde(default, alias = "reasoning_effort")]
+    reasoning_effort: Option<String>,
+    #[serde(default, alias = "session_mode")]
+    session_mode: Option<SessionMode>,
 }
 
 fn default_main() -> String {
@@ -273,6 +297,10 @@ struct RawAgentFrontmatter {
     #[serde(default)]
     alias: Option<String>,
     role: String,
+    #[serde(default, alias = "reasoningEffort")]
+    reasoning_effort: Option<String>,
+    #[serde(default, alias = "sessionMode")]
+    session_mode: Option<SessionMode>,
     #[serde(default)]
     host_tools: Vec<String>,
     #[serde(default)]
@@ -291,16 +319,68 @@ struct RawAgentIo {
     outputs: Vec<String>,
 }
 
+pub trait LayerResolver {
+    fn resolve(&self, name: &str, version: &str) -> Result<Layer>;
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct LayerRef {
+    name: String,
+    version: String,
+    digest: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RawEntry {
+    Llm,
+    Script { command: Vec<String> },
+}
+
+struct Compilation<'a> {
+    version: &'a str,
+    require_exact_model: bool,
+    resolver: Option<&'a dyn LayerResolver>,
+    layers: BTreeMap<String, Layer>,
+    images: Vec<BoundImage>,
+    blobs: BTreeMap<String, (ArtifactRef, Vec<u8>)>,
+}
+
 pub fn compile_package(
     pkg_dir: &Path,
     backend_override: Option<&str>,
     model_override: Option<&str>,
 ) -> Result<CompiledPackage> {
+    compile_package_with_effort(pkg_dir, backend_override, model_override, None)
+}
+
+pub fn compile_package_with_effort(
+    pkg_dir: &Path,
+    backend_override: Option<&str>,
+    model_override: Option<&str>,
+    reasoning_effort_override: Option<&str>,
+) -> Result<CompiledPackage> {
+    compile_package_with_layers(
+        pkg_dir,
+        backend_override,
+        model_override,
+        reasoning_effort_override,
+        None,
+    )
+}
+
+pub fn compile_package_with_layers(
+    pkg_dir: &Path,
+    backend_override: Option<&str>,
+    model_override: Option<&str>,
+    reasoning_effort_override: Option<&str>,
+    resolver: Option<&dyn LayerResolver>,
+) -> Result<CompiledPackage> {
     let manifest_path = safe_join(pkg_dir, "genome.yaml")?;
     let raw_yaml = fs::read_to_string(&manifest_path)
         .map_err(|e| Error::invalid(format!("missing genome.yaml in {:?}: {e}", pkg_dir)))?;
     let doc_val = parse_yaml_doc(&raw_yaml)?;
-    let doc: RawGenomeDoc = serde_json::from_value(doc_val)
+    let mut doc: RawGenomeDoc = serde_json::from_value(doc_val)
         .map_err(|e| Error::invalid(format!("genome.yaml schema error: {e}")))?;
     if doc.api_version != "agentgenome.io/v1" || doc.kind != "Genome" {
         return Err(Error::invalid(
@@ -309,6 +389,20 @@ pub fn compile_package(
     }
     ensure_nonempty_tests_dir(pkg_dir)?;
 
+    // A script-only package has no LLM runtime to pin or override.
+    let scripts_only = doc
+        .spec
+        .nodes
+        .iter()
+        .flat_map(|node| &node.workers)
+        .flat_map(|worker| &worker.agents)
+        .all(|agent| matches!(agent.entry, Some(RawEntry::Script { .. })));
+    let (backend_override, model_override, reasoning_effort_override) = if scripts_only {
+        doc.spec.runtime = RawRuntime::default();
+        (Some("script"), None, None)
+    } else {
+        (backend_override, model_override, reasoning_effort_override)
+    };
     let raw_rt_backend = doc
         .spec
         .runtime
@@ -320,6 +414,13 @@ pub fn compile_package(
         .spec
         .runtime
         .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_rt_effort = doc
+        .spec
+        .runtime
+        .reasoning_effort
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -335,6 +436,7 @@ pub fn compile_package(
 
     let pinned_backend = raw_rt_backend;
     let pinned_model = raw_rt_model;
+    let pinned_effort = raw_rt_effort;
     let require_exact_model = doc
         .spec
         .runtime
@@ -348,6 +450,9 @@ pub fn compile_package(
 
     let clean_b_ovr = backend_override.map(str::trim).filter(|s| !s.is_empty());
     let clean_m_ovr = model_override.map(str::trim).filter(|s| !s.is_empty());
+    let clean_e_ovr = reasoning_effort_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if require_exact_model {
         if let (Some(pb), Some(ob)) = (pinned_backend, clean_b_ovr)
             && pb != ob
@@ -363,13 +468,23 @@ pub fn compile_package(
                 "package pins exact model `{pm}` (`requireExactModel: true`); cannot override with `{om}`"
             )));
         }
+        if let (Some(pe), Some(oe)) = (pinned_effort, clean_e_ovr)
+            && pe != oe
+        {
+            return Err(Error::invalid(format!(
+                "package pins exact reasoningEffort `{pe}` (`requireExactModel: true`); cannot override with `{oe}`"
+            )));
+        }
     }
 
-    let has_pinned_runtime =
-        pinned_backend.is_some() || pinned_model.is_some() || require_exact_model;
+    let has_pinned_runtime = pinned_backend.is_some()
+        || pinned_model.is_some()
+        || pinned_effort.is_some()
+        || require_exact_model;
 
     let backend = clean_b_ovr.or(pinned_backend).unwrap_or("qoder").to_owned();
     let resolved_model: Option<String> = clean_m_ovr.or(pinned_model).map(str::to_owned);
+    let resolved_effort: Option<String> = clean_e_ovr.or(pinned_effort).map(str::to_owned);
     let run_inputs: BTreeSet<&str> = doc.spec.io.inputs.iter().map(String::as_str).collect();
     let node_outputs: BTreeMap<String, BTreeSet<String>> = doc
         .spec
@@ -388,17 +503,29 @@ pub fn compile_package(
         .collect();
     let output_bindings = map_output_bindings(doc.spec.io.outputs);
 
-    let mut blob_map: BTreeMap<String, (ArtifactRef, Vec<u8>)> = BTreeMap::new();
+    let mut build = Compilation {
+        version: &doc.metadata.version,
+        require_exact_model,
+        resolver,
+        layers: BTreeMap::new(),
+        images: Vec::new(),
+        blobs: BTreeMap::new(),
+    };
     let mut nodes = Vec::with_capacity(doc.spec.nodes.len());
-    for rn in doc.spec.nodes {
+    for mut rn in doc.spec.nodes {
+        for worker in &mut rn.workers {
+            worker.layers.splice(..0, doc.spec.layers.iter().cloned());
+        }
         nodes.push(compile_node(
             pkg_dir,
             rn,
             &backend,
             resolved_model.as_deref(),
+            resolved_effort.as_deref(),
             &run_inputs,
             &node_outputs,
-            &mut blob_map,
+            doc.spec.edges.as_deref().unwrap_or_default(),
+            &mut build,
         )?);
     }
 
@@ -409,21 +536,29 @@ pub fn compile_package(
         quota: doc.spec.quota.into(),
         max_parallel_pods: doc.spec.max_parallel_pods,
         output_bindings,
+        images: build.images,
+        layers: build.layers,
+        edges: doc
+            .spec
+            .edges
+            .unwrap_or_else(|| RouteEdge::from_dependencies(&nodes)),
         nodes,
     };
     graph.validate()?;
 
+    let blobs = build.blobs.into_values().collect();
     Ok(CompiledPackage {
         name: doc.metadata.name,
         version: doc.metadata.version,
         description: doc.metadata.description,
         backend,
         model: resolved_model.unwrap_or_default(),
+        reasoning_effort: resolved_effort,
         has_pinned_runtime,
         require_exact_model,
         declared_inputs: doc.spec.io.inputs,
         graph,
-        blobs: blob_map.into_values().collect(),
+        blobs,
     })
 }
 
@@ -447,9 +582,11 @@ fn compile_node(
     rn: RawNode,
     default_backend: &str,
     default_model: Option<&str>,
+    default_effort: Option<&str>,
     run_inputs: &BTreeSet<&str>,
     node_outputs: &BTreeMap<String, BTreeSet<String>>,
-    blobs: &mut BTreeMap<String, (ArtifactRef, Vec<u8>)>,
+    edges: &[RouteEdge],
+    build: &mut Compilation<'_>,
 ) -> Result<NodeDefinition> {
     let mut inputs = BTreeMap::new();
     for (local_k, bind) in rn.inputs {
@@ -462,9 +599,13 @@ fn compile_node(
             }
             InputSource::RunInput(rk)
         } else if let (Some(nid), Some(key)) = (bind.from_node, bind.key) {
-            if !rn.dependencies.contains(&nid) {
+            if !rn.dependencies.contains(&nid)
+                && !edges
+                    .iter()
+                    .any(|edge| edge.from.contains(&nid) && edge.to.contains(&rn.id))
+            {
                 return Err(Error::invalid(format!(
-                    "node `{}` binds fromNode `{nid}` which is not listed in its dependencies",
+                    "node `{}` binds fromNode `{nid}` without a dependency or incoming route",
                     rn.id
                 )));
             }
@@ -487,7 +628,7 @@ fn compile_node(
         inputs.insert(local_k, src);
     }
 
-    let mut verifier_mount: Option<(String, ArtifactRef)> = None;
+    let mut verifier_ref: Option<ArtifactRef> = None;
     if let Some(ref vpath) = rn.contract.verifier {
         let full = safe_join(pkg_dir, vpath)?;
         let bytes = fs::read(&full).map_err(|e| {
@@ -496,8 +637,7 @@ fn compile_node(
         if let Ok(txt) = std::str::from_utf8(&bytes) {
             check_no_host_paths(vpath, txt)?;
         }
-        let art = register_blob(bytes, blobs);
-        verifier_mount = Some((format!(".genome/{vpath}"), art));
+        verifier_ref = Some(register_blob(bytes, &mut build.blobs));
     }
 
     let join_rule = parse_join_rule(&rn.join_rule)?;
@@ -508,8 +648,9 @@ fn compile_node(
             rw,
             default_backend,
             default_model,
-            verifier_mount.as_ref(),
-            blobs,
+            default_effort,
+            build,
+            &rn.id,
         )?);
     }
 
@@ -522,6 +663,7 @@ fn compile_node(
             required_outputs: rn.contract.required_outputs.into_iter().collect(),
             description: rn.contract.description,
             verifier: rn.contract.verifier,
+            verifier_ref,
         },
         start_gate: rn.start_gate.map(|prompt| HumanGateSpec { prompt }),
         workers,
@@ -529,18 +671,123 @@ fn compile_node(
     })
 }
 
+impl Compilation<'_> {
+    fn resolve_layers(&mut self, refs: &[LayerRef]) -> Result<Vec<String>> {
+        let mut stack = Vec::new();
+
+        for r in refs {
+            sandbox_path(&r.name)?;
+            sandbox_path(&r.version)?;
+            if r.name.contains('/') || r.version.contains('/') {
+                return Err(Error::invalid("invalid layer name or version"));
+            }
+            let layer = match self
+                .layers
+                .values()
+                .find(|l| l.name == r.name && l.version == r.version)
+            {
+                Some(cached) => cached,
+                None => {
+                    let resolver = self
+                        .resolver
+                        .ok_or_else(|| Error::invalid("layers require a LayerResolver"))?;
+                    let l = resolver.resolve(&r.name, &r.version)?;
+                    if l.name != r.name || l.version != r.version {
+                        return Err(Error::invalid("resolver returned wrong layer identity"));
+                    }
+                    if self.layers.contains_key(&l.digest) {
+                        return Err(Error::invalid("inconsistent manifests for layer digest"));
+                    }
+                    self.layers.entry(l.digest.clone()).or_insert(l)
+                }
+            };
+            if r.digest.as_ref().is_some_and(|d| d != &layer.digest) {
+                return Err(Error::invalid("layer digest mismatch"));
+            }
+            if stack.contains(&layer.digest) {
+                continue;
+            }
+            stack.push(layer.digest.clone());
+        }
+        Ok(stack)
+    }
+}
+
+fn validate_schemas(
+    root: &Path,
+    image: &AgentImage,
+    layers: &BTreeMap<String, Layer>,
+) -> Result<()> {
+    for schema in image
+        .inputs
+        .iter()
+        .chain(&image.outputs)
+        .filter_map(|io| io.schema.as_deref())
+    {
+        sandbox_path(schema)?;
+        if image.layers.iter().any(|id| {
+            layers
+                .get(id)
+                .is_some_and(|layer| layer.resources.contains_key(schema))
+        }) {
+            continue;
+        }
+        let path = root.join(schema);
+        if !path.is_file() || !path.canonicalize()?.starts_with(root.canonicalize()?) {
+            return Err(Error::invalid(format!("unresolved IO schema: {schema}")));
+        }
+    }
+    Ok(())
+}
+
+fn legacy_io(paths: &[String], direction: &str, reserved: &[IoEntry]) -> Vec<IoEntry> {
+    paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let format = match Path::new(path).extension().and_then(|e| e.to_str()) {
+                Some("json") => "json",
+                Some("csv") => "csv",
+                Some("md") => "markdown",
+                _ => "binary",
+            };
+            let mut key = format!("{direction}_{index}");
+            while reserved.iter().any(|io| io.key == key) {
+                key.push('_');
+            }
+            IoEntry {
+                key,
+                path: path.clone(),
+                format: format.into(),
+                schema: None,
+                required: true,
+            }
+        })
+        .collect()
+}
+
+fn normalize_io_path(path: &mut String) -> Result<()> {
+    validate_rel_path(path)?;
+    if path.split('/').any(|part| part == ".") {
+        *path = path
+            .split('/')
+            .filter(|part| *part != ".")
+            .collect::<Vec<_>>()
+            .join("/");
+    }
+    sandbox_path(path)
+}
+
 fn compile_worker(
     pkg_dir: &Path,
     rw: RawWorker,
     default_backend: &str,
     default_model: Option<&str>,
-    verifier_mount: Option<&(String, ArtifactRef)>,
-    blobs: &mut BTreeMap<String, (ArtifactRef, Vec<u8>)>,
+    default_effort: Option<&str>,
+    build: &mut Compilation<'_>,
+    node_id: &str,
 ) -> Result<WorkerTemplate> {
     let mut mounts = BTreeMap::new();
-    if let Some((target, art)) = verifier_mount {
-        mounts.insert(target.as_str().to_owned(), art.clone());
-    }
     for m in rw.mounts {
         validate_rel_path(&m.to)?;
         let src_path = safe_join(pkg_dir, &m.from)?;
@@ -553,7 +800,7 @@ fn compile_worker(
         if let Ok(txt) = std::str::from_utf8(&bytes) {
             check_no_machine_paths(&m.from, txt)?;
         }
-        let art = register_blob(bytes, blobs);
+        let art = register_blob(bytes, &mut build.blobs);
         mounts.insert(m.to, art);
     }
 
@@ -570,16 +817,131 @@ fn compile_worker(
     };
 
     let mut agents = Vec::with_capacity(rw.agents.len());
-    for ab in rw.agents {
-        agents.push(compile_agent_binding(
-            pkg_dir,
-            &rw.id,
-            ab,
-            default_backend,
-            default_model,
-            &perms,
-            &routing,
-        )?);
+    for mut ab in rw.agents {
+        let mut refs = rw.layers.clone();
+        refs.append(&mut ab.layers);
+        let layers = build.resolve_layers(&refs)?;
+        let mut inputs = ab.inputs.take();
+        let mut outputs = ab.outputs.take();
+        for item in inputs.iter_mut().chain(&mut outputs).flatten() {
+            normalize_io_path(&mut item.path)?;
+        }
+        let index = ab.index.take();
+        let tags = std::mem::take(&mut ab.tags);
+        let (agent, entry) = match ab.entry.take() {
+            Some(RawEntry::Script { command }) => {
+                if !ab.agent_file.is_empty() {
+                    return Err(Error::invalid(
+                        "script entry and agent ref are mutually exclusive",
+                    ));
+                }
+                for key in &ab.primitives {
+                    let name = key.strip_prefix("invoke_sop:").unwrap_or_default();
+                    if !super::entities::valid_sop_name(name) || !perms.allowed_tools.contains(key)
+                    {
+                        return Err(Error::invalid(
+                            "Script primitives require explicit invoke_sop:<package> permission",
+                        ));
+                    }
+                }
+                let ins = inputs.as_deref().unwrap_or_default();
+                let outs = outputs.as_deref().unwrap_or_default();
+                let agent = AgentTemplate {
+                    agent_ref: format!("agent:{}", ab.name),
+                    name: ab.name,
+                    alias: clean_alias(ab.alias),
+                    role: "script".into(),
+                    backend_ref: "script".into(),
+                    model: None,
+                    reasoning_effort: None,
+                    session_mode: SessionMode::Stateless,
+                    instructions: String::new(),
+                    mount_branch: ab.mount_branch,
+                    host_tools: Vec::new(),
+                    granted_tools: ab.primitives,
+                    write_paths: outs
+                        .iter()
+                        .filter(|o| o.path != "$stdout")
+                        .map(|o| o.path.clone())
+                        .collect(),
+                    io_inputs: ins.iter().map(|i| i.path.clone()).collect(),
+                    io_outputs: outs.iter().map(|o| o.path.clone()).collect(),
+                };
+                (agent, EntrySpec::Script { command })
+            }
+            Some(RawEntry::Llm) | None => {
+                if !ab.primitives.is_empty() {
+                    return Err(Error::invalid("LLM primitives belong to agent frontmatter"));
+                }
+                let mut agent = compile_agent_binding(
+                    pkg_dir,
+                    &rw.id,
+                    ab,
+                    default_backend,
+                    default_model,
+                    default_effort,
+                    &perms,
+                    &routing,
+                )?;
+                for path in agent.io_inputs.iter_mut().chain(&mut agent.io_outputs) {
+                    normalize_io_path(path)?;
+                }
+                for (binding, paths) in [
+                    (&inputs, &mut agent.io_inputs),
+                    (&outputs, &mut agent.io_outputs),
+                ] {
+                    if let Some(items) = binding {
+                        if !paths.is_empty() && items.iter().map(|io| &io.path).ne(paths.iter()) {
+                            return Err(Error::invalid(
+                                "binding IO conflicts with agent frontmatter",
+                            ));
+                        }
+                        *paths = items.iter().map(|io| io.path.clone()).collect();
+                    }
+                }
+                let entry = EntrySpec::Llm {
+                    instructions: register_blob(
+                        agent.instructions.as_bytes().to_vec(),
+                        &mut build.blobs,
+                    ),
+                    runtime: Some(RuntimeSpec {
+                        backend: agent.backend_ref.clone(),
+                        model: agent.model.clone(),
+                        reasoning_effort: agent.reasoning_effort.clone(),
+                        require_exact_model: build.require_exact_model,
+                    }),
+                };
+                (agent, entry)
+            }
+        };
+        let inputs = inputs.unwrap_or_else(|| {
+            legacy_io(
+                &agent.io_inputs,
+                "in",
+                outputs.as_deref().unwrap_or_default(),
+            )
+        });
+        let outputs = outputs.unwrap_or_else(|| legacy_io(&agent.io_outputs, "out", &inputs));
+        let mut image = AgentImage {
+            digest: String::new(),
+            name: agent.name.clone(),
+            version: build.version.into(),
+            index,
+            tags,
+            summary: rw.goal.clone(),
+            inputs,
+            outputs,
+            entry,
+            layers,
+        };
+        validate_schemas(pkg_dir, &image, &build.layers)?;
+        image.digest = image.content_digest()?;
+        build.images.push(BoundImage {
+            node: node_id.into(),
+            worker: rw.id.clone(),
+            image,
+        });
+        agents.push(agent);
     }
 
     Ok(WorkerTemplate {
@@ -596,12 +958,14 @@ fn compile_worker(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_agent_binding(
     pkg_dir: &Path,
     worker_id: &str,
     ab: RawAgentBinding,
     default_backend: &str,
     default_model: Option<&str>,
+    default_effort: Option<&str>,
     perms: &PermissionSet,
     routing: &PodRoutingPolicy,
 ) -> Result<AgentTemplate> {
@@ -662,6 +1026,10 @@ fn compile_agent_binding(
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .or_else(|| default_model.map(str::to_owned)),
+        reasoning_effort: clean_alias(ab.reasoning_effort)
+            .or_else(|| clean_alias(fm.reasoning_effort))
+            .or_else(|| default_effort.map(str::to_owned)),
+        session_mode: ab.session_mode.or(fm.session_mode).unwrap_or_default(),
         instructions: body,
         mount_branch: ab.mount_branch,
         host_tools: fm.host_tools,
@@ -716,7 +1084,7 @@ fn parse_join_rule(raw: &str) -> Result<JoinRule> {
     Err(Error::invalid(format!("unsupported joinRule `{raw}`")))
 }
 
-fn register_blob(
+pub(crate) fn register_blob(
     bytes: Vec<u8>,
     blobs: &mut BTreeMap<String, (ArtifactRef, Vec<u8>)>,
 ) -> ArtifactRef {
@@ -780,4 +1148,356 @@ fn scan_test_tree(path: &Path) -> Result<()> {
         check_no_machine_paths(&path.display().to_string(), txt)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn script() -> Value {
+        json!({
+            "name":"clean", "entry":{"kind":"script","command":["python3","clean.py"]},
+            "inputs":[{"key":"source","path":"inputs/input.csv","format":"csv"}],
+            "outputs":[{"key":"result","path":"$stdout","format":"json"}]
+        })
+    }
+
+    fn compile(
+        agent: Value,
+        layers: Value,
+        resolver: Option<&dyn LayerResolver>,
+    ) -> Result<CompiledPackage> {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join("tests"))?;
+        fs::write(dir.path().join("tests/smoke"), "sample")?;
+        fs::write(dir.path().join("local.json"), "{}")?;
+        fs::write(
+            dir.path().join("clean.md"),
+            "---\nname: clean\nrole: writer\nio:\n  inputs: [state.json]\n  outputs: [state.json]\n---\nProcess in place",
+        )?;
+        #[cfg(unix)]
+        let outside = tempfile::NamedTempFile::new()?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("escape.json"))?;
+        let doc = json!({
+            "apiVersion":"agentgenome.io/v1","kind":"Genome","metadata":{"name":"test"},
+            "spec":{"nodes":[{"id":"step","workers":[{"id":"w","goal":"clean",
+                "quota":{"maxDepth":2},"layers":layers,"agents":[agent]}]}]}
+        });
+        fs::write(dir.path().join("genome.yaml"), doc.to_string())?;
+        compile_package_with_layers(dir.path(), None, None, None, resolver)
+    }
+
+    #[test]
+    fn script_compiles_without_model() -> Result<()> {
+        let pkg = compile(script(), json!([]), None)?;
+        let agent = &pkg.graph.nodes[0].workers[0].agents[0];
+        assert_eq!(agent.backend_ref, "script");
+        assert!(agent.model.is_none());
+        let image = &pkg.graph.images[0].image;
+        assert!(image.outputs[0].required);
+        assert!(
+            matches!(&image.entry, EntrySpec::Script{command} if command == &["python3","clean.py"])
+        );
+        assert_eq!(
+            image.digest,
+            compile(script(), json!([]), None)?.graph.images[0]
+                .image
+                .digest
+        );
+        let mut bad = script();
+        bad["entry"]["command"] = json!([]);
+        assert!(compile(bad, json!([]), None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn io_paths_keys_and_schemas() -> Result<()> {
+        for path in ["../escape", "/etc/passwd", "a/../z", "C:\\root", "", "."] {
+            let mut bad = script();
+            bad["outputs"][0]["path"] = json!(path);
+            assert!(compile(bad, json!([]), None).is_err(), "{path}");
+        }
+        let mut duplicate = script();
+        duplicate["outputs"] =
+            json!([duplicate["outputs"][0], {"key":"result","path":"b","format":"binary"}]);
+        assert!(compile(duplicate, json!([]), None).is_err());
+        for schema in ["missing.json", "../escape.json", "escape.json", "/outside"] {
+            let mut bad = script();
+            bad["outputs"][0]["schema"] = json!(schema);
+            assert!(compile(bad, json!([]), None).is_err(), "{schema}");
+        }
+        let mut good = script();
+        good["outputs"][0]["schema"] = json!("local.json");
+        compile(good, json!([]), None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn yaml_script_flow_needs_no_llm_or_legacy_dependencies() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join("tests"))?;
+        fs::write(dir.path().join("tests/smoke"), "sample")?;
+        fs::write(
+            dir.path().join("genome.yaml"),
+            r#"apiVersion: agentgenome.io/v1
+kind: Genome
+metadata: {name: flow}
+spec:
+  runtime: {requireExactModel: true}
+  edges:
+    - from: [extract]
+      to: [check]
+      when: 200
+    - from: [check]
+      to: [extract]
+      when: 300
+      maxRounds: 2
+  nodes:
+    - id: extract
+      contract: {requiredOutputs: [report]}
+      workers:
+        - id: first
+          goal: extract
+          quota: {maxDepth: 2}
+          agents:
+            - name: producer
+              entry: {kind: script, command: [echo, ok]}
+              outputs: [{key: report, path: "$stdout", format: markdown}]
+    - id: check
+      inputs:
+        data: {fromNode: extract, key: report}
+      workers:
+        - id: second
+          goal: check
+          quota: {maxDepth: 2}
+          agents:
+            - name: verifier
+              entry: {kind: script, command: [cat, data]}
+"#,
+        )?;
+        let pkg = compile_package(dir.path(), None, None)?;
+        assert_eq!(pkg.backend, "script");
+        assert!(!pkg.require_exact_model);
+        assert_eq!(pkg.graph.edges[1].max_rounds, Some(2));
+        assert_eq!(pkg.graph.images.len(), 2);
+        let mut graph = pkg.graph;
+        graph.edges[0].max_rounds = Some(1);
+        graph.validate()?;
+        // Both arcs capped, but the data dependency would require check to run before extract.
+        graph.nodes[1]
+            .contract
+            .required_outputs
+            .insert("feedback".into());
+        graph.nodes[0].inputs.insert(
+            "review".into(),
+            InputSource::NodeOutput {
+                node_id: "check".into(),
+                key: "feedback".into(),
+            },
+        );
+        graph.edges[1].when = Some(crate::core::protocol::entities::BriefStatus::Ok);
+        assert!(graph.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_paths_layer_writes_and_llm_binding() -> Result<()> {
+        for path in ["./out/file.json", "out/./file.json"] {
+            let mut agent = script();
+            agent["outputs"][0]["path"] = json!(path);
+            let pkg = compile(agent, json!([]), None)?;
+            assert_eq!(pkg.graph.images[0].image.outputs[0].path, "out/file.json");
+        }
+        let mut bad = script();
+        bad["outputs"][0]["path"] = json!("./.genome/layers/base/schema.json");
+        assert!(compile(bad, json!([{"name":"base","version":"1"}]), Some(&Registry)).is_err());
+        let graph = compile(json!({"name":"clean","ref":"clean.md"}), json!([]), None)?.graph;
+        for field in ["model", "instructions", "backend"] {
+            let mut changed = graph.clone();
+            let t = &mut changed.nodes[0].workers[0].agents[0];
+            match field {
+                "model" => t.model = Some("other".into()),
+                "instructions" => t.instructions.push_str("tampered"),
+                _ => t.backend_ref = "script".into(),
+            }
+            assert!(changed.validate().is_err(), "{field}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn script_outputs_never_grant_patterns() {
+        for path in ["*", "**", "out/**"] {
+            let mut agent = script();
+            agent["outputs"][0]["path"] = json!(path);
+            assert!(compile(agent, json!([]), None).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn old_in_place_io_and_conflicting_binding() -> Result<()> {
+        let agent = json!({"name":"clean","ref":"clean.md"});
+        let pkg = compile(agent.clone(), json!([]), None)?;
+        let image = &pkg.graph.images[0].image;
+        assert_eq!(image.inputs[0].path, image.outputs[0].path);
+        assert_ne!(image.inputs[0].key, image.outputs[0].key);
+        let mut changed = agent;
+        changed["outputs"] = json!([{"key":"in_0","path":"state.json","format":"json"}]);
+        let compiled = compile(changed.clone(), json!([]), None)?;
+        let hybrid = &compiled.graph.images[0].image;
+        assert_eq!(hybrid.outputs[0].key, "in_0");
+        assert_ne!(hybrid.inputs[0].key, "in_0");
+        changed["outputs"] = json!([{"key":"a","path":"other.json","format":"json"}]);
+        assert!(compile(changed, json!([]), None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn graph_validates_layer_permissions_bindings_and_paths_after_transport() -> Result<()> {
+        let pkg = compile(
+            script(),
+            json!([{"name":"base","version":"1"}]),
+            Some(&Registry),
+        )?;
+        let graph: GraphDefinition = serde_json::from_value(
+            serde_json::to_value(pkg.graph).map_err(|e| Error::internal(e.to_string()))?,
+        )
+        .map_err(|e| Error::internal(e.to_string()))?;
+        graph.validate()?;
+        let digest = graph.images[0].image.layers[0].clone();
+        let mut missing = graph.clone();
+        missing.layers.clear();
+        assert!(missing.validate().is_err());
+        let mut foreign = graph.clone();
+        foreign.images[0].worker = "other".into();
+        assert!(foreign.validate().is_err());
+        for tool in ["expand", "merge", "shell"] {
+            let mut invalid = graph.clone();
+            let perms = &mut invalid.nodes[0].workers[0].permissions;
+            perms.allowed_tools.insert(tool.into());
+            let layer = invalid
+                .layers
+                .get_mut(&digest)
+                .ok_or_else(|| Error::invalid("test layer"))?;
+            if tool == "shell" {
+                layer.requires_shell = true;
+            } else {
+                layer.required_tools.insert(tool.into());
+            }
+            assert!(invalid.validate().is_err(), "{tool}");
+        }
+        let art = graph.layers[&digest].entry.clone();
+        for path in [
+            "./.genome/layers/base/schema.json",
+            ".genome/layers/base/./schema.json",
+            ".genome/layers/base",
+            "schema.json/sub",
+        ] {
+            let mut invalid = graph.clone();
+            invalid.nodes[0].workers[0]
+                .mounts
+                .insert(path.into(), art.clone());
+            assert!(invalid.validate().is_err(), "{path}");
+        }
+        let mut nested = graph.clone();
+        nested
+            .layers
+            .get_mut(&digest)
+            .ok_or_else(|| Error::invalid("test layer"))?
+            .resources
+            .insert("schema.json/sub".into(), art);
+        assert!(nested.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn first_input_cannot_come_only_from_a_loop() -> Result<()> {
+        use crate::core::protocol::entities::BriefStatus;
+        let mut graph = compile(script(), json!([]), None)?.graph;
+        graph.nodes[0]
+            .contract
+            .required_outputs
+            .insert("report".into());
+        graph.nodes[0].inputs.insert(
+            "data".into(),
+            InputSource::NodeOutput {
+                node_id: "step".into(),
+                key: "report".into(),
+            },
+        );
+        graph.edges.push(RouteEdge {
+            from: vec!["step".into()],
+            to: vec!["step".into()],
+            when: Some(BriefStatus::Revise),
+            max_rounds: Some(1),
+            key_map: BTreeMap::new(),
+        });
+        assert!(graph.validate().is_err());
+        Ok(())
+    }
+
+    struct Registry;
+    impl LayerResolver for Registry {
+        fn resolve(&self, name: &str, version: &str) -> Result<Layer> {
+            let entry = register_blob(name.as_bytes().to_vec(), &mut BTreeMap::new());
+            Ok(Layer {
+                digest: entry.sha256.clone(),
+                name: name.into(),
+                version: version.into(),
+                tags: vec![],
+                description: String::new(),
+                requires_shell: name == "shell",
+                required_tools: if name == "tool" {
+                    BTreeSet::from(["Edit".into()])
+                } else {
+                    BTreeSet::new()
+                },
+                resources: BTreeMap::from([("schema.json".into(), entry.clone())]),
+                entry,
+            })
+        }
+    }
+
+    #[test]
+    fn layer_resolution_is_pinned_deduplicated_and_permission_checked() -> Result<()> {
+        let layer = json!({"name":"base","version":"1"});
+        let mut with_schema = script();
+        with_schema["outputs"][0]["schema"] = json!("schema.json");
+        let pkg = compile(with_schema, json!([layer, layer]), Some(&Registry))?;
+        assert_eq!(pkg.graph.layers.len(), 1);
+        assert_eq!(
+            pkg.graph.images[0].image.layers,
+            vec![format!("{:x}", Sha256::digest(b"base"))]
+        );
+        assert!(compile(script(), json!([layer]), None).is_err());
+        for name in ["shell", "tool"] {
+            assert!(
+                compile(
+                    script(),
+                    json!([{"name":name,"version":"1"}]),
+                    Some(&Registry)
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            compile(
+                script(),
+                json!([layer,{"name":"other","version":"1"}]),
+                Some(&Registry)
+            )
+            .is_err()
+        );
+        assert!(
+            compile(
+                script(),
+                json!([{"name":"base","version":"1","digest":"bad"}]),
+                Some(&Registry)
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 }

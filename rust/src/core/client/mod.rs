@@ -1,6 +1,8 @@
 //! Official Core remote HTTP SDK (`CoreClient`) used by `teacher/` and `cli/`.
 
-use crate::core::protocol::entities::{DesiredRunState, Node, Run};
+use crate::core::protocol::entities::{
+    DesiredRunState, Node, Run, WorkloadKind, WorkloadPolicy, default_scheduler,
+};
 use crate::core::protocol::graph::GraphDefinition;
 use crate::core::protocol::model::ArtifactRef;
 use crate::core::protocol::primitives::DomainEvent;
@@ -133,9 +135,29 @@ impl CoreClient {
             draft,
             request_id: request_id.to_string(),
         };
+        self.submit_workload(req, WorkloadKind::Run, Default::default())
+            .await
+    }
+    pub async fn submit_workload(
+        &self,
+        request: CreateRunRequest,
+        kind: WorkloadKind,
+        policy: WorkloadPolicy,
+    ) -> Result<Run> {
+        policy.validate()?;
+        let path = if kind == WorkloadKind::Daemon {
+            "daemons"
+        } else {
+            "runs"
+        };
+        let req = crate::core::server::WorkloadRequest {
+            request,
+            policy,
+            scheduler_name: default_scheduler(),
+        };
         let resp = self
             .http
-            .post(format!("{}/v1/runs", self.endpoint))
+            .post(format!("{}/v1/{path}", self.endpoint))
             .header(AUTHORIZATION, self.bearer())
             .json(&req)
             .send()
@@ -189,9 +211,15 @@ impl CoreClient {
     }
 
     pub async fn list_runs(&self) -> Result<Vec<Run>> {
+        self.workloads("runs").await
+    }
+    pub async fn list_daemons(&self) -> Result<Vec<Run>> {
+        self.workloads("daemons").await
+    }
+    async fn workloads(&self, path: &str) -> Result<Vec<Run>> {
         let resp = self
             .http
-            .get(format!("{}/v1/runs", self.endpoint))
+            .get(format!("{}/v1/{path}", self.endpoint))
             .header(AUTHORIZATION, self.bearer())
             .send()
             .await
@@ -199,6 +227,30 @@ impl CoreClient {
         decode_response(resp).await
     }
 
+    pub async fn teacher(
+        &self,
+        run_id: &str,
+        message: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        if run_id.is_empty()
+            || !run_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err(Error::invalid("invalid run_id"));
+        }
+        let base = format!("{}/v1/runs/{run_id}", self.endpoint);
+        let req = match message {
+            Some(msg) => self.http.post(format!("{base}/channel")).json(msg),
+            None => self.http.get(format!("{base}/brief")),
+        };
+        let resp = req
+            .header(AUTHORIZATION, self.bearer())
+            .send()
+            .await
+            .map_err(|e| Error::new(ErrorCode::Io, e.to_string()))?;
+        decode_response(resp).await
+    }
     pub async fn get_run_trace(&self, run_id: &str) -> Result<serde_json::Value> {
         let resp = self
             .http

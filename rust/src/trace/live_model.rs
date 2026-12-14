@@ -26,6 +26,7 @@ pub struct LiveRunsPayload {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LiveRunSummary {
+    pub parent_run_id: Option<String>,
     pub run_id: String,
     pub title: String,
     pub alias: Option<String>,
@@ -85,6 +86,9 @@ pub struct LiveMountFile {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LivePhase {
+    pub ref_versions: BTreeMap<String, String>,
+    pub brief: Option<crate::core::protocol::entities::ControlBrief>,
+    pub rounds: BTreeMap<usize, u32>,
     pub phase_id: String,
     pub title: String,
     pub alias: Option<String>,
@@ -122,6 +126,8 @@ pub struct LiveQuotaView {
 pub struct LiveTurnView {
     pub seq: u64,
     pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     pub input_size: u64,
     pub input_preview: Option<String>,
     pub events_size: Option<u64>,
@@ -140,6 +146,8 @@ pub struct LiveAgentRow {
     pub role: String,
     pub backend: String,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     pub mount_branch: String,
     pub phase: String,
     pub host_tools: Vec<String>,
@@ -203,6 +211,14 @@ pub struct LiveLogLine {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveMetrics {
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
+    #[serde(default)]
+    pub edges: Vec<crate::core::protocol::graph::RouteEdge>,
+    #[serde(default)]
+    pub children: Vec<LiveRunSummary>,
+    #[serde(default)]
+    pub pending_gates: Vec<super::GateNotice>,
     pub seq: u64,
     pub follow_target: Option<String>,
     pub run: LiveRunHeader,
@@ -218,6 +234,7 @@ pub fn summarize_run(run: &Run, nodes: &[Node]) -> LiveRunSummary {
         .count();
     let is_draft = run.spec.desired == DesiredRunState::Draft;
     LiveRunSummary {
+        parent_run_id: run.spec.parent_run_id.clone(),
         run_id: run.meta.id.as_str().to_owned(),
         title: run.spec.graph_name.as_str().to_owned(),
         alias: run.spec.graph_alias.as_deref().map(str::to_owned),
@@ -252,12 +269,34 @@ pub fn build_live_metrics_with_mounts(
         .filter(|nv| nv.node.status.phase == NodePhase::Failed)
         .map(|nv| nv.node.meta.id.as_str())
         .collect();
-    let dag = compute_dag_stats(&proj.nodes);
+    // Explicit forward routes are dependencies for layout only. Back edges never add ranks.
+    let mut layout = proj.nodes.clone();
+    for edge in proj.run.spec.edges.iter().filter(|e| {
+        matches!(
+            e.when,
+            None | Some(crate::core::protocol::entities::BriefStatus::Ok)
+        )
+    }) {
+        for nv in layout
+            .iter_mut()
+            .filter(|n| edge.to.contains(&n.node.spec.name))
+        {
+            for from in &edge.from {
+                if let Some((id, _)) = node_names.iter().find(|(_, name)| **name == from)
+                    && !nv.node.spec.dependencies.iter().any(|x| x == *id)
+                {
+                    nv.node.spec.dependencies.push(id.to_string());
+                }
+            }
+        }
+    }
+    let dag = compute_dag_stats(&layout);
 
     let mut phases = Vec::with_capacity(proj.nodes.len());
     let mut workers = Vec::new();
-    for nv in &proj.nodes {
+    for nv in &layout {
         phases.push(project_phase(
+            proj,
             nv,
             &node_names,
             &failed_nodes,
@@ -281,6 +320,7 @@ pub fn build_live_metrics_with_mounts(
                 .collect();
             for wn in &nv.workers {
                 workers.push(project_worker(
+                    &nv.node,
                     &wn.worker,
                     &wn.agents,
                     &titles,
@@ -301,6 +341,10 @@ pub fn build_live_metrics_with_mounts(
     let follow_target = pick_follow_target(&workers);
 
     LiveMetrics {
+        parent_run_id: proj.run.spec.parent_run_id.clone(),
+        edges: proj.run.spec.edges.clone(),
+        children: proj.children.clone(),
+        pending_gates: proj.pending_gates.clone(),
         seq,
         follow_target,
         run: LiveRunHeader {
@@ -328,6 +372,7 @@ pub fn build_live_metrics_with_mounts(
 }
 
 fn project_phase(
+    proj: &super::RunTraceProjection,
     nv: &super::NodeTraceView,
     node_names: &BTreeMap<&str, &str>,
     failed_nodes: &BTreeSet<&str>,
@@ -360,7 +405,19 @@ fn project_phase(
     let layer = dag.layers.get(&n.meta.id).copied().unwrap_or(0);
     let is_bottleneck = out_deg >= 2
         || (node_names.len() > 1 && out_deg > 0 && out_deg == dag.max_out && layer == 0);
+    let brief = current_brief(nv);
+    let ref_versions = brief
+        .into_iter()
+        .flat_map(|b| {
+            b.refs.iter().filter_map(|key| {
+                resolve_ref(proj, nv, b, key).map(|art| (key.clone(), art.sha256))
+            })
+        })
+        .collect();
     LivePhase {
+        brief: brief.cloned(),
+        ref_versions,
+        rounds: n.status.rounds.clone(),
         phase_id: n.meta.id.as_str().to_owned(),
         title: n.spec.name.as_str().to_owned(),
         alias: n.spec.alias.as_deref().map(str::to_owned),
@@ -374,7 +431,7 @@ fn project_phase(
         worker_total: total,
         dependencies: deps,
         upstream_failed,
-        gate_waiting: n.spec.start_gate.is_some() && !n.status.gate_approved,
+        gate_waiting: proj.pending_gates.iter().any(|g| g.node_id == n.meta.id),
         join_rule: fmt_join(n.spec.root_join),
         required_outputs: copy_set(&n.spec.contract.required_outputs),
         verifier: n.spec.contract.verifier.as_deref().map(str::to_owned),
@@ -435,17 +492,29 @@ fn project_input_bindings(
 }
 
 fn project_mounts(
+    node: &Node,
     mounts: &BTreeMap<String, ArtifactRef>,
     previews: &BTreeMap<String, String>,
 ) -> Vec<LiveMountFile> {
-    mounts
-        .iter()
-        .map(|(path, art)| LiveMountFile {
+    let mut files = Vec::new();
+    if let (Some(vpath), Some(vref)) = (
+        node.spec.contract.verifier.as_deref(),
+        node.spec.contract.verifier_ref.as_ref(),
+    ) {
+        files.push(LiveMountFile {
+            path: format!("[control-plane]/{vpath}"),
+            size: vref.size,
+            preview: previews.get(&vref.id).map(|s| s.as_str().to_owned()),
+        });
+    }
+    for (path, art) in mounts {
+        files.push(LiveMountFile {
             path: path.as_str().to_owned(),
             size: art.size,
             preview: previews.get(&art.id).map(|s| s.as_str().to_owned()),
-        })
-        .collect()
+        });
+    }
+    files
 }
 
 fn copy_vec(items: &[String]) -> Vec<String> {
@@ -472,6 +541,7 @@ fn project_routing(
 }
 
 fn project_worker(
+    node: &Node,
     w: &Worker,
     agents: &[Agent],
     titles: &BTreeMap<&str, &str>,
@@ -531,7 +601,7 @@ fn project_worker(
         budget_exceeded: w.spec.pod_quota.is_exhausted_by(&w.status.used_quota),
         branches: map_keys(&w.spec.branches),
         mounts: map_keys(&w.spec.mounts),
-        mount_files: project_mounts(&w.spec.mounts, mount_previews),
+        mount_files: project_mounts(node, &w.spec.mounts, mount_previews),
         entry_agents,
         mergers,
         allowed_mentions,
@@ -569,6 +639,7 @@ fn preview_worker_from_template(
             role: a.role.as_str().to_owned(),
             backend: a.backend_ref.as_str().to_owned(),
             model: a.model.as_deref().map(str::to_owned),
+            reasoning_effort: a.reasoning_effort.as_deref().map(str::to_owned),
             mount_branch: a.mount_branch.as_str().to_owned(),
             phase: st.into(),
             host_tools: copy_vec(&a.host_tools),
@@ -593,7 +664,7 @@ fn preview_worker_from_template(
         quota: quota_view(&tpl.quota, &tpl.quota),
         branches: branches.into_iter().collect(),
         mounts: map_keys(&tpl.mounts),
-        mount_files: project_mounts(&tpl.mounts, mount_previews),
+        mount_files: project_mounts(node, &tpl.mounts, mount_previews),
         entry_agents,
         mergers,
         allowed_mentions,
@@ -617,6 +688,7 @@ fn project_agent(a: &Agent, previews: &BTreeMap<String, String>) -> LiveAgentRow
         .map(|t| LiveTurnView {
             seq: t.delivery_seq,
             phase: format!("{:?}", t.phase).to_lowercase(),
+            reasoning_effort: t.reasoning_effort.clone(),
             input_size: t.input_ref.size,
             input_preview: previews.get(&t.input_ref.id).cloned(),
             events_size: t.events_ref.as_ref().map(|r| r.size),
@@ -636,6 +708,7 @@ fn project_agent(a: &Agent, previews: &BTreeMap<String, String>) -> LiveAgentRow
         role: a.spec.role.as_str().to_owned(),
         backend: a.spec.backend_ref.as_str().to_owned(),
         model: a.spec.model.as_deref().map(str::to_owned),
+        reasoning_effort: a.spec.reasoning_effort.as_deref().map(str::to_owned),
         mount_branch: a.spec.mount_branch.as_str().to_owned(),
         phase: format!("{:?}", a.status.phase).to_lowercase(),
         host_tools: copy_vec(&a.spec.host_tools),
@@ -741,4 +814,58 @@ fn span_seconds(start_iso: &str, end_iso: &str) -> Option<f64> {
     let s = DateTime::parse_from_rfc3339(start_iso).ok()?;
     let e = DateTime::parse_from_rfc3339(end_iso).ok()?;
     Some(((e - s).num_milliseconds().max(0) as f64) / 1000.0)
+}
+
+use crate::core::protocol::entities::ControlBrief;
+pub(super) fn current_brief(view: &super::NodeTraceView) -> Option<&ControlBrief> {
+    view.node.status.brief.as_ref().or_else(|| {
+        view.workers
+            .iter()
+            .filter(|w| w.worker.spec.epoch == view.node.status.epoch)
+            .flat_map(|w| &w.agents)
+            .filter_map(|a| a.status.sync.as_ref())
+            .filter(|s| s.last_exit.is_some())
+            .max_by_key(|s| s.state_since_ms)
+            .and_then(|s| s.last_exit.as_ref())
+            .map(|exit| &exit.output.brief)
+    })
+}
+
+pub(super) fn resolve_ref(
+    proj: &super::RunTraceProjection,
+    view: &super::NodeTraceView,
+    brief: &ControlBrief,
+    key: &str,
+) -> Option<ArtifactRef> {
+    if !brief.refs.iter().any(|k| k == key) {
+        return None;
+    }
+    let status = &view.node.status;
+    if status.brief.is_some() {
+        return status.brief_refs.get(key).cloned();
+    }
+    // Before adoption the preview and its body refer to the exact same receipt.
+    for w in view
+        .workers
+        .iter()
+        .filter(|w| w.worker.spec.epoch == status.epoch)
+    {
+        for a in &w.agents {
+            if let Some(exit) = a.status.sync.as_ref().and_then(|s| s.last_exit.as_ref())
+                && std::ptr::eq(&exit.output.brief, brief)
+            {
+                return proj
+                    .run
+                    .spec
+                    .brief_artifacts(
+                        &view.node.spec.name,
+                        &w.worker.spec.local_id,
+                        &a.spec.name,
+                        &exit.output,
+                    )
+                    .remove(key);
+            }
+        }
+    }
+    None
 }

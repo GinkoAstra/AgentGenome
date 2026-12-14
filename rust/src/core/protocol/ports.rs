@@ -10,8 +10,53 @@ use super::primitives::{DiffView, DomainEvent, IntentRecord, MemoryEntry, Memory
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ControllerNode {
+    pub controller_id: String,
+    pub labels: BTreeMap<String, String>,
+    pub active_sessions: Vec<String>,
+    pub last_heartbeat_ms: i64,
+}
+
+pub enum TeacherEffect<'a> {
+    Enqueue(&'a Worker, &'a Agent),
+    Approve(&'a Node),
+    Reserve,
+    Reply(&'a str),
+}
+
 /// Persistence port implemented by `database/` (`core` has zero raw SQL).
 pub trait StateRepository: Send + Sync {
+    /// CAS the target, append the event and persist the replay receipt together.
+    fn teacher_effect(
+        &self,
+        run: &Run,
+        key: &str,
+        receipt: &str,
+        effect: TeacherEffect<'_>,
+    ) -> Result<Option<DomainEvent>>;
+    fn apply_schedule(
+        &self,
+        snap: &crate::core::scheduler::RunSnapshot,
+        patches: &[crate::core::scheduler::SpecPatch],
+        limit: usize,
+    ) -> Result<Vec<DomainEvent>>;
+    fn list_workers_by_controller(&self, controller_id: &str) -> Result<(u64, Vec<Worker>)>;
+    fn count_active_containers(&self) -> Result<usize>;
+    fn record_controller_heartbeat(&self, node: &ControllerNode) -> Result<()>;
+    fn healthy_controllers(&self, since: i64) -> Result<Vec<ControllerNode>>;
+    fn sync_status_event(
+        &self,
+        controller_id: &str,
+        agent: &Agent,
+        summary: &str,
+    ) -> Result<(Agent, DomainEvent)>;
+    fn create_run_once(
+        &self,
+        key: &str,
+        run: &Run,
+        nodes: &[Node],
+    ) -> Result<(Run, Option<DomainEvent>)>;
     // Runs
     fn create_run(&self, run: &Run, nodes: &[Node]) -> Result<()>;
     fn get_run(&self, run_id: &str) -> Result<Run>;
@@ -106,7 +151,21 @@ pub enum MergeOutcome {
 }
 
 /// Pod Namespace & Worktree isolation port managed by `Controller (Kubelet)`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct VolumeBinding {
+    pub host_dir: PathBuf,
+    pub mode: String,
+}
 pub trait NamespaceManager: Send + Sync {
+    fn mount_volumes(&self, pod: &Path, names: &[String]) -> Result<String>;
+    fn publish_volumes(
+        &self,
+        pod: &Path,
+        branch: &str,
+        names: &[String],
+        paths: &[String],
+        allow: &[String],
+    ) -> Result<()>;
     /// Initialize shared Pod root + `main` git repository seeded with `inputs` and read-only `mounts`, returning `(pod_dir, main_head_rev)`.
     fn init_pod(
         &self,

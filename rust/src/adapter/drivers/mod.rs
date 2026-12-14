@@ -5,6 +5,7 @@
 use crate::adapter::ir::{AgentEvent, DriverLaunch, ToolMcpMount, VendorDriver};
 use crate::core::protocol::Result;
 use crate::core::protocol::cri::{ContainerStartSpec, RuntimeCapabilities, TurnInput};
+use crate::core::protocol::entities::SessionMode;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -142,10 +143,20 @@ impl VendorDriver for PiDriver {
                 error: None,
             }),
             "message_end" => parse_pi_assistant(&v),
-            "usage" => Some(AgentEvent::UsageReported {
-                provider_calls: v.get("provider_calls").and_then(Value::as_u64),
-                tokens: v.get("tokens").and_then(Value::as_u64),
-            }),
+            "usage" => {
+                let (input_tokens, cached_input_tokens) = normalize_input_and_cached_tokens(&v);
+                Some(AgentEvent::UsageReported {
+                    provider_calls: v.get("provider_calls").and_then(Value::as_u64),
+                    tokens: v.get("tokens").and_then(Value::as_u64),
+                    input_tokens,
+                    cached_input_tokens,
+                    output_tokens: v.get("output_tokens").and_then(Value::as_u64),
+                    reasoning_tokens: v
+                        .get("reasoning_output_tokens")
+                        .or_else(|| v.get("reasoning_tokens"))
+                        .and_then(Value::as_u64),
+                })
+            }
             _ => None,
         }
     }
@@ -218,11 +229,18 @@ impl VendorDriver for CliDriver {
         tool_mount: Option<&ToolMcpMount>,
     ) -> Result<DriverLaunch> {
         let model = spec.model.as_deref().or(self.model.as_deref());
+        let disable_codex_shell = self.vendor == CliVendor::Codex && codex_disables_shell(spec);
+        let ephemeral =
+            self.vendor == CliVendor::Codex && spec.session_mode == SessionMode::Stateless;
         let args = build_cli_args(
             self.vendor,
             session_ref,
             model,
+            spec.reasoning_effort.as_deref(),
             &spec.host_tools,
+            spec.allow_shell,
+            disable_codex_shell,
+            ephemeral,
             tool_mount,
         );
         Ok(DriverLaunch {
@@ -265,6 +283,15 @@ impl VendorDriver for CliDriver {
                     out.push(AgentEvent::SessionBound {
                         session_id: sid.to_owned(),
                     });
+                }
+                if self.vendor == CliVendor::Qoder
+                    && v.pointer("/message/stop_reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    && let Some(u) = v.pointer("/message/usage")
+                    && let Some(usage_ev) = extract_usage_from_value(u)
+                {
+                    out.push(usage_ev);
                 }
                 if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
                     for b in blocks {
@@ -352,11 +379,8 @@ impl VendorDriver for CliDriver {
                 }
             }
             "result" | "turn.completed" => {
-                if let Some(tokens) = extract_usage_tokens(&v) {
-                    out.push(AgentEvent::UsageReported {
-                        provider_calls: Some(1),
-                        tokens: Some(tokens),
-                    });
+                if let Some(usage_ev) = extract_usage_event(&v) {
+                    out.push(usage_ev);
                 }
                 let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                 if is_err {
@@ -388,30 +412,115 @@ impl VendorDriver for CliDriver {
     }
 }
 
-fn extract_usage_tokens(v: &Value) -> Option<u64> {
-    let u = v.get("usage")?;
-    if let Some(total) = u.get("total_tokens").and_then(Value::as_u64) {
-        return Some(total);
-    }
-    let inp = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-    let out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-    if inp > 0 || out > 0 {
-        Some(inp.saturating_add(out))
+fn normalize_input_and_cached_tokens(u: &Value) -> (Option<u64>, Option<u64>) {
+    let raw_inp = u.get("input_tokens").and_then(Value::as_u64);
+    let codex_cached = u.get("cached_input_tokens").and_then(Value::as_u64);
+    let claude_cache_read = u.get("cache_read_input_tokens").and_then(Value::as_u64);
+    let claude_cache_create = u
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if codex_cached.is_some() {
+        (raw_inp, codex_cached)
+    } else if let Some(cr) = claude_cache_read {
+        (
+            Some(
+                raw_inp
+                    .unwrap_or(0)
+                    .saturating_add(cr)
+                    .saturating_add(claude_cache_create),
+            ),
+            Some(cr),
+        )
     } else {
-        None
+        (raw_inp, None)
     }
 }
 
+fn extract_usage_event(v: &Value) -> Option<AgentEvent> {
+    extract_usage_from_value(v.get("usage")?)
+}
+
+fn extract_usage_from_value(u: &Value) -> Option<AgentEvent> {
+    let (input_tokens, cached_input_tokens) = normalize_input_and_cached_tokens(u);
+    let output_tokens = u.get("output_tokens").and_then(Value::as_u64);
+    let reasoning_tokens = u
+        .get("reasoning_output_tokens")
+        .or_else(|| u.get("reasoning_tokens"))
+        .and_then(Value::as_u64);
+    let tokens = if let Some(total) = u.get("total_tokens").and_then(Value::as_u64) {
+        total
+    } else {
+        let inp = input_tokens.unwrap_or(0);
+        let out = output_tokens.unwrap_or(0);
+        if inp > 0 || out > 0 {
+            inp.saturating_add(out)
+        } else {
+            return None;
+        }
+    };
+    Some(AgentEvent::UsageReported {
+        provider_calls: Some(1),
+        tokens: Some(tokens),
+        input_tokens,
+        cached_input_tokens,
+        output_tokens,
+        reasoning_tokens,
+    })
+}
+
+/// Returns true when a Codex container has no write or shell execution capability.
+pub fn codex_disables_shell(spec: &ContainerStartSpec) -> bool {
+    if spec.bootstrap.write_paths.is_empty() {
+        return true;
+    }
+    if spec.host_tools.is_empty() {
+        return !spec.allow_shell;
+    }
+    let has_write_tool = spec.host_tools.iter().any(|t| {
+        matches!(
+            t.trim().to_ascii_lowercase().as_str(),
+            "*" | "write" | "edit" | "write_file"
+        )
+    });
+    let has_shell_tool = spec.host_tools.iter().any(|t| {
+        matches!(
+            t.trim().to_ascii_lowercase().as_str(),
+            "*" | "bash" | "sh" | "shell" | "run_command" | "command_execution"
+        )
+    });
+    if has_write_tool {
+        return false;
+    }
+    !(spec.allow_shell && has_shell_tool)
+}
+
+/// Returns true when Codex has shell disabled for a non-empty read-only `host_tools` declaration
+/// (e.g. `[Read, Glob, Grep]`), so `agent-mcp` should expose worktree-jailed `read_file`/`list_files`.
+pub fn codex_needs_readonly_fs_mcp(spec: &ContainerStartSpec) -> bool {
+    !spec.host_tools.is_empty() && codex_disables_shell(spec)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_cli_args(
     vendor: CliVendor,
     session_ref: Option<&str>,
     model: Option<&str>,
+    reasoning_effort: Option<&str>,
     host_tools: &[String],
+    allow_shell: bool,
+    disable_codex_shell: bool,
+    ephemeral: bool,
     tool_mount: Option<&ToolMcpMount>,
 ) -> Vec<String> {
     match vendor {
         CliVendor::Codex => {
             let mut a = vec!["exec".into()];
+            if let Some(eff) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty()) {
+                let eff_str = serde_json::to_string(eff).unwrap_or_else(|_| format!("\"{eff}\""));
+                a.push("-c".into());
+                a.push(format!("model_reasoning_effort={eff_str}"));
+            }
             if let Some(tm) = tool_mount {
                 let cmd_str =
                     serde_json::to_string(&tm.executable.display().to_string()).unwrap_or_default();
@@ -426,9 +535,18 @@ fn build_cli_args(
                     a.push(format!("mcp_servers.{}.env.{k}={val_str}", tm.server_name));
                 }
             }
+            if disable_codex_shell {
+                a.push("--disable".into());
+                a.push("shell_tool".into());
+                a.push("--disable".into());
+                a.push("unified_exec".into());
+            }
+            a.push("--ignore-rules".into());
             if let Some(s) = session_ref {
                 a.push("resume".into());
                 a.push(s.to_owned());
+            } else if ephemeral {
+                a.push("--ephemeral".into());
             }
             a.push("--dangerously-bypass-approvals-and-sandbox".into());
             a.push("--skip-git-repo-check".into());
@@ -459,6 +577,16 @@ fn build_cli_args(
                 for tool in host_tools {
                     a.push("--allowed-tools".into());
                     a.push(tool.as_str().to_owned());
+                }
+                let declares_shell = host_tools.iter().any(|t| {
+                    matches!(
+                        t.trim().to_ascii_lowercase().as_str(),
+                        "*" | "bash" | "sh" | "shell" | "run_command"
+                    )
+                });
+                if !allow_shell && !declares_shell {
+                    a.push("--disallowed-tools".into());
+                    a.push("Bash".into());
                 }
             }
             if let Some(tm) = tool_mount {
@@ -551,5 +679,28 @@ impl VendorDriver for ProgramDriver {
 
     fn parse_event_line(&self, line: &str) -> Option<AgentEvent> {
         serde_json::from_str::<AgentEvent>(line).ok()
+    }
+}
+
+/// A deterministic program has no model, provider session or prompt.
+pub struct ScriptDriver;
+
+impl ScriptDriver {
+    pub fn launch(
+        cmd: &[String],
+        input: &crate::core::protocol::cri::ActivationInput,
+    ) -> Result<DriverLaunch> {
+        let Some((program, args)) = cmd.split_first().filter(|(s, _)| !s.trim().is_empty()) else {
+            return Err(crate::core::protocol::Error::invalid(
+                "missing script command",
+            ));
+        };
+        Ok(DriverLaunch {
+            program: program.into(),
+            args: args.to_vec(),
+            env: BTreeMap::new(),
+            stdin_payload: serde_json::to_string(input)
+                .map_err(|e| crate::core::protocol::Error::invalid(e.to_string()))?,
+        })
     }
 }

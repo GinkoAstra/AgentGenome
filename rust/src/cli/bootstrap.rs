@@ -31,35 +31,75 @@ pub struct AssembledSystem {
 }
 
 pub async fn launch_system(cfg: BootstrapConfig) -> Result<AssembledSystem> {
+    let root = cfg.data_dir.clone();
+    launch_with_runtime(cfg, &root).await
+}
+
+// A managed control plane retains the legacy data/ database and Pod layout.
+// Both managed and manual agentd always bind <home>/agentd.sock.
+fn artifact_dir(home: &Path) -> PathBuf {
+    let old = home.join("data/artifacts");
+    if old.is_dir() {
+        old
+    } else {
+        home.join("artifacts")
+    }
+}
+pub(super) async fn launch_with_runtime(
+    cfg: BootstrapConfig,
+    root: &Path,
+) -> Result<AssembledSystem> {
     std::fs::create_dir_all(&cfg.data_dir)?;
+    super::daemon::prepare_volumes(root, &cfg.data_dir)?;
     let pool = Arc::new(SqlitePool::open(cfg.data_dir.join("state.sqlite3"))?);
     let repo = Arc::new(SqliteRepository::new(pool));
-    let artifacts = Arc::new(FsArtifactStore::new(cfg.data_dir.join("artifacts"))?);
+    let artifacts = Arc::new(FsArtifactStore::new(artifact_dir(root))?);
     let namespaces = Arc::new(GitNamespaceManager::new(cfg.data_dir.join("pods"))?);
 
-    let api = Arc::new(CoreApi::new(repo, artifacts, namespaces));
-    let tools = Arc::new(AgentToolGateway::new(Arc::clone(&api)));
-    let trace = Arc::new(TraceService::new(Arc::clone(&api)));
+    let api = Arc::new(CoreApi::new(repo, artifacts.clone(), namespaces));
+    let home = root.to_path_buf();
+    let tools = Arc::new(
+        AgentToolGateway::new(Arc::clone(&api)).with_registry(Arc::new(move |name| {
+            super::packages::installed_sop(&home, name)
+        })),
+    );
+    let trace =
+        Arc::new(TraceService::new(Arc::clone(&api)).with_data(root.canonicalize()?, artifacts));
 
     let rt_root = cfg.data_dir.join("runtimes");
     let mut runtimes = default_runtimes(&rt_root)?;
-    for (k, v) in cfg.extra_runtimes {
-        runtimes.insert(k, v);
+    for (k, v) in &cfg.extra_runtimes {
+        runtimes.insert(k.clone(), v.clone());
     }
 
     let (listener, endpoint) = bind_listener(cfg.bind_addr).await?;
 
-    let scheduler = Arc::new(Scheduler::new(
-        "sched-main",
-        "kubelet-local",
-        Arc::clone(&api),
-    ));
-    let controller = Arc::new(PodController::new(
-        "kubelet-local",
-        Arc::clone(&api),
-        runtimes,
-        Some(endpoint.as_str().to_owned()),
-    ));
+    let limit = std::env::var("AG_MAX_CONCURRENT_CONTAINERS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(8);
+    let scheduler =
+        Arc::new(Scheduler::new("sched-main", "kubelet-local", Arc::clone(&api)).with_limit(limit));
+    let controller = Arc::new(if cfg.extra_runtimes.is_empty() {
+        PodController::connected(
+            "kubelet-local",
+            Arc::new(crate::core::controller::LocalControlPlaneClient(
+                api.clone(),
+            )),
+            Arc::new(agentd_client(root, "kubelet-local")),
+            endpoint.clone(),
+            runtime_services(),
+        )
+    } else {
+        PodController::new(
+            "kubelet-local",
+            Arc::clone(&api),
+            runtimes,
+            Some(endpoint.as_str().to_owned()),
+        )
+        .with_services(runtime_services())
+    });
 
     let state = ServerState {
         api: Arc::clone(&api),
@@ -117,4 +157,23 @@ pub fn default_runtimes(rt_root: &Path) -> Result<BTreeMap<String, Arc<dyn Agent
         );
     }
     Ok(map)
+}
+
+pub fn exec_turn(args: &[String]) -> Result<()> {
+    crate::adapter::agentd::exec_turn(args)
+}
+
+pub fn supervise_turn(args: &[String]) -> Result<()> {
+    crate::adapter::agentd::supervise(args)
+}
+
+pub fn serve_agentd(home: &Path) -> Result<()> {
+    crate::adapter::agentd::serve(home, Arc::new(FsArtifactStore::new(artifact_dir(home))?))
+}
+pub fn agentd_client(home: &Path, parent: &str) -> crate::adapter::agentd::AgentdClient {
+    crate::adapter::agentd::AgentdClient::new(home, parent)
+}
+
+pub fn runtime_services() -> Arc<dyn crate::core::protocol::cri::RuntimeServices> {
+    Arc::new(crate::adapter::runtime::Services)
 }

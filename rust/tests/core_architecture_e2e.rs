@@ -40,9 +40,11 @@ struct MockRuntimeState {
     started: BTreeMap<String, ContainerStartSpec>,
     delivered: BTreeMap<String, u64>,
     prompts: BTreeMap<String, Vec<String>>,
+    turn_sessions: BTreeMap<String, Vec<Option<String>>>,
     stopped: BTreeSet<String>,
     busy_agents: BTreeSet<String>,
     active_agents: BTreeSet<String>,
+    hold_next_delivery: BTreeSet<String>,
 }
 
 /// Deterministic in-memory CRI (`AgentRuntime`) so Kubelet + Scheduler tests run in milliseconds.
@@ -83,12 +85,19 @@ impl AgentRuntime for MockRuntime {
         if st.busy_agents.contains(&handle.agent_id) {
             return Err(Error::new(ErrorCode::Busy, "turn still running"));
         }
+        if st.hold_next_delivery.remove(&handle.agent_id) {
+            st.active_agents.insert(handle.agent_id.clone());
+        }
         st.delivered
             .insert(handle.agent_id.clone(), input.delivery_seq);
         st.prompts
             .entry(handle.agent_id.clone())
             .or_default()
             .push(input.rendered_prompt.clone());
+        st.turn_sessions
+            .entry(handle.agent_id.clone())
+            .or_default()
+            .push(input.session_ref.clone());
         Ok(DeliveryReceipt {
             delivery_seq: input.delivery_seq,
             accepted: true,
@@ -123,6 +132,7 @@ impl AgentRuntime for MockRuntime {
                 provider_calls: Some(1),
                 tool_calls: Some(1),
                 tokens: Some(100),
+                ..Usage::default()
             },
             summary: Some("mock turn idle".into()),
             produced_artifacts: Vec::new(),
@@ -183,6 +193,7 @@ impl TestHarness {
         runtimes.insert("mock".into(), Arc::new(MockRuntime::default()));
         let scheduler = Scheduler::new("sched-test", "kubelet-test", Arc::clone(&api));
         let controller = PodController::new("kubelet-test", Arc::clone(&api), runtimes, None);
+        let controller = controller.with_services(agentgenome::cli::bootstrap::runtime_services());
         Self {
             _dir: dir,
             api,
@@ -256,6 +267,8 @@ fn single_agent_worker(local_id: &str, deps: &[&str], quota: Quota) -> WorkerTem
             backend_ref: "mock".into(),
             agent_ref: "agent:default".into(),
             model: None,
+            reasoning_effort: None,
+            session_mode: Default::default(),
             instructions: "do work".into(),
             mount_branch: "main".into(),
             host_tools: Vec::new(),
@@ -289,6 +302,9 @@ fn boil_water_while_washing_and_cutting_vegetables_converges() {
         .unwrap();
 
     let graph = GraphDefinition {
+        edges: Vec::new(),
+        images: Vec::new(),
+        layers: BTreeMap::new(),
         name: "breakfast-sop".into(),
         alias: None,
         description: "cook breakfast".into(),
@@ -320,6 +336,7 @@ fn boil_water_while_washing_and_cutting_vegetables_converges() {
                     required_outputs: BTreeSet::from(["prep_bundle".into()]),
                     description: "Boil water in parallel with washing -> cutting vegetables".into(),
                     verifier: None,
+                    verifier_ref: None,
                 },
                 start_gate: None,
                 workers: vec![
@@ -345,6 +362,7 @@ fn boil_water_while_washing_and_cutting_vegetables_converges() {
                     required_outputs: BTreeSet::from(["meal".into()]),
                     description: "Cook final breakfast".into(),
                     verifier: None,
+                    verifier_ref: None,
                 },
                 start_gate: None,
                 workers: vec![single_agent_worker("chef", &[], small_quota())],
@@ -506,6 +524,8 @@ fn pod_namespace_git_worktree_fork_diff_mention_and_merge_closed_loop() {
                 backend_ref: "mock".into(),
                 agent_ref: "agent:coder".into(),
                 model: None,
+                reasoning_effort: None,
+                session_mode: Default::default(),
                 instructions: "write code in worktree".into(),
                 mount_branch: "feat-coder".into(),
                 host_tools: Vec::new(),
@@ -521,6 +541,8 @@ fn pod_namespace_git_worktree_fork_diff_mention_and_merge_closed_loop() {
                 backend_ref: "mock".into(),
                 agent_ref: "agent:checker".into(),
                 model: None,
+                reasoning_effort: None,
+                session_mode: Default::default(),
                 instructions: "review diff and merge".into(),
                 mount_branch: "main".into(),
                 host_tools: Vec::new(),
@@ -539,6 +561,9 @@ fn pod_namespace_git_worktree_fork_diff_mention_and_merge_closed_loop() {
     };
 
     let graph = GraphDefinition {
+        edges: Vec::new(),
+        images: Vec::new(),
+        layers: BTreeMap::new(),
         name: "pod-collab".into(),
         alias: None,
         description: String::new(),
@@ -554,6 +579,7 @@ fn pod_namespace_git_worktree_fork_diff_mention_and_merge_closed_loop() {
                 required_outputs: BTreeSet::from(["deliverable".into()]),
                 description: "verified code".into(),
                 verifier: None,
+                verifier_ref: None,
             },
             start_gate: None,
             workers: vec![pod_tpl],
@@ -712,7 +738,26 @@ fn self_recursive_expand_and_join_conserves_quota() {
     let h = TestHarness::new();
     let pub_actor = Actor::publisher("user");
 
+    let solve_vfy = h
+        .api
+        .put_artifact(
+            &pub_actor,
+            br#"#!/usr/bin/env python3
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+if not (root / "inputs/joined/a_out").is_file() or (root / "inputs/joined/a_out").read_bytes() != b"alpha":
+    sys.exit(1)
+if not (root / "out/final.txt").is_file() or (root / "out/final.txt").read_bytes() != b"alpha+beta":
+    sys.exit(1)
+"#,
+            "text/x-python",
+        )
+        .unwrap();
+
     let graph = GraphDefinition {
+        edges: Vec::new(),
+        images: Vec::new(),
+        layers: BTreeMap::new(),
         name: "recursive-solve".into(),
         alias: None,
         description: String::new(),
@@ -727,7 +772,8 @@ fn self_recursive_expand_and_join_conserves_quota() {
             contract: StepContract {
                 required_outputs: BTreeSet::from(["final_answer".into()]),
                 description: "recursive decomposition".into(),
-                verifier: None,
+                verifier: Some("spec/verify_solve.py".into()),
+                verifier_ref: Some(solve_vfy),
             },
             start_gate: None,
             workers: vec![single_agent_worker("root", &[], small_quota())],
@@ -819,11 +865,27 @@ fn self_recursive_expand_and_join_conserves_quota() {
     h.seal_worker(rid, &sub_c, "main", "c_out", b"gamma");
     h.settle(rid);
 
-    // `Join` automatically resumes parent `Worker` & `Agent` with merged sub-outputs!
+    // `Join` automatically resumes parent `Worker` & `Agent` with merged sub-outputs materialized on disk!
     let resumed = h.api.get_worker(&root_wid).unwrap();
     assert_eq!(resumed.status.phase, WorkerPhase::Running);
     assert!(resumed.status.outputs.contains_key("a_out"));
     assert!(resumed.status.outputs.contains_key("b_out"));
+    let root_shared =
+        PathBuf::from(resumed.status.namespace_dir.as_deref().unwrap()).join("shared");
+    assert_eq!(
+        fs::read(root_shared.join("inputs/joined/a_out")).unwrap(),
+        b"alpha"
+    );
+    assert_eq!(
+        fs::read(root_shared.join("inputs/joined/b_out")).unwrap(),
+        b"beta"
+    );
+    assert_eq!(
+        fs::read(root_shared.join("inputs/joined/c_out")).unwrap(),
+        b"gamma"
+    );
+    fs::create_dir_all(root_shared.join("out")).unwrap();
+    fs::write(root_shared.join("out/final.txt"), b"alpha+beta").unwrap();
 
     h.seal_worker(rid, &root_wid, "main", "final_answer", b"alpha+beta");
     h.settle(rid);
@@ -839,6 +901,9 @@ fn competitive_best_of_k_preempts_slower_siblings() {
     let pub_actor = Actor::publisher("user");
 
     let graph = GraphDefinition {
+        edges: Vec::new(),
+        images: Vec::new(),
+        layers: BTreeMap::new(),
         name: "race".into(),
         alias: None,
         description: String::new(),
@@ -854,6 +919,7 @@ fn competitive_best_of_k_preempts_slower_siblings() {
                 required_outputs: BTreeSet::from(["solution".into()]),
                 description: "first valid wins".into(),
                 verifier: None,
+                verifier_ref: None,
             },
             start_gate: None,
             workers: vec![
@@ -978,6 +1044,9 @@ async fn full_server_client_trace_and_teacher_daemon_e2e() {
     assert!(Path::new(&prepared.guide_path).exists());
 
     let graph = GraphDefinition {
+        edges: Vec::new(),
+        images: Vec::new(),
+        layers: BTreeMap::new(),
         name: "http-run".into(),
         alias: None,
         description: String::new(),
@@ -1107,6 +1176,9 @@ fn security_and_edge_invariants_hold_under_adversarial_inputs() {
     let doomed = single_agent_worker("doomed", &["w1"], zero_quota);
 
     let graph = GraphDefinition {
+        edges: Vec::new(),
+        images: Vec::new(),
+        layers: BTreeMap::new(),
         name: "adversarial".into(),
         alias: None,
         description: String::new(),
@@ -1249,7 +1321,7 @@ fn compile_create_sop_genome_and_preview_not_applied_in_trace() {
     let pub_actor = Actor::publisher("teacher");
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
 
-    for (pkg_name, expected_nodes) in [("create-sop", 3usize)] {
+    for (pkg_name, expected_nodes) in [("create-sop", 2usize)] {
         let pkg_dir = repo_root.join("examples").join(pkg_name);
         let compiled = compile_package(&pkg_dir, None, None)
             .unwrap_or_else(|e| panic!("failed to compile {pkg_name}: {e}"));
@@ -1332,7 +1404,7 @@ async fn multi_host_install_and_mcp_auto_start_daemon_roundtrip() {
     let compiled =
         agentgenome::core::protocol::compiler::compile_package(&pkg_dir, None, None).unwrap();
     assert_eq!(compiled.name, "create-sop");
-    assert_eq!(compiled.graph.nodes.len(), 3);
+    assert_eq!(compiled.graph.nodes.len(), 2);
 
     // 2. Non-destructive host installation & clean uninstallation across Qoder, Claude, Codex, and Pi
     for client in [
@@ -1452,6 +1524,9 @@ fn scheduler_negative_feedback_verifier_loop_and_stall_reclaim() {
     worker_tpl.agents[0].mount_branch = "feat-work".into();
 
     let graph = GraphDefinition {
+        edges: Vec::new(),
+        images: Vec::new(),
+        layers: BTreeMap::new(),
         name: "verifier-feedback-loop".into(),
         alias: None,
         description: String::new(),
@@ -1467,6 +1542,7 @@ fn scheduler_negative_feedback_verifier_loop_and_stall_reclaim() {
                 required_outputs: BTreeSet::from(["result".into()]),
                 description: "must pass python verifier".into(),
                 verifier: Some("spec/verify_out.py".into()),
+                verifier_ref: None,
             },
             start_gate: None,
             workers: vec![worker_tpl],
@@ -1549,6 +1625,9 @@ fn scheduler_negative_feedback_verifier_loop_and_stall_reclaim() {
     stall_tpl.max_unsealed_idle_nudges = Some(1);
     let downstream_tpl = single_agent_worker("downstream_pod", &["lazy_pod"], small_quota());
     let stall_graph = GraphDefinition {
+        edges: Vec::new(),
+        images: Vec::new(),
+        layers: BTreeMap::new(),
         name: "stall-reclaim".into(),
         alias: None,
         description: String::new(),
@@ -1564,6 +1643,7 @@ fn scheduler_negative_feedback_verifier_loop_and_stall_reclaim() {
                 required_outputs: BTreeSet::from(["must_seal".into()]),
                 description: "agent never calls merge".into(),
                 verifier: None,
+                verifier_ref: None,
             },
             start_gate: None,
             workers: vec![stall_tpl, downstream_tpl],
@@ -1646,6 +1726,8 @@ fn turn_boundary_safe_handoff_defers_active_and_discards_failed_intents() {
                 backend_ref: "mock".into(),
                 agent_ref: "agent:coder".into(),
                 model: None,
+                reasoning_effort: None,
+                session_mode: Default::default(),
                 instructions: "author".into(),
                 mount_branch: "feat-coder".into(),
                 host_tools: Vec::new(),
@@ -1661,6 +1743,8 @@ fn turn_boundary_safe_handoff_defers_active_and_discards_failed_intents() {
                 backend_ref: "mock".into(),
                 agent_ref: "agent:checker".into(),
                 model: None,
+                reasoning_effort: None,
+                session_mode: Default::default(),
                 instructions: "reviewer".into(),
                 mount_branch: "main".into(),
                 host_tools: Vec::new(),
@@ -1678,6 +1762,9 @@ fn turn_boundary_safe_handoff_defers_active_and_discards_failed_intents() {
         max_unsealed_idle_nudges: None,
     };
     let graph = GraphDefinition {
+        edges: Vec::new(),
+        images: Vec::new(),
+        layers: BTreeMap::new(),
         name: "turn-boundary".into(),
         alias: None,
         description: String::new(),
@@ -1857,8 +1944,11 @@ async fn agent_mcp_scoped_primitives_materializer_and_bidirectional_cli_ir() {
         agent_id: "r1:n1:w1:coder".into(),
         agent_ref: "agent:coder".into(),
         model: Some("dfmodel".into()),
+        reasoning_effort: None,
+        session_mode: Default::default(),
         instructions: "implement".into(),
         worktree_path: "/tmp/wt".into(),
+        allow_shell: true,
         host_tools: Vec::new(),
         granted_tools: vec!["diff".into(), "mention".into()],
         bootstrap: agentgenome::core::protocol::primitives::AgentBootstrapBundle {
@@ -1971,6 +2061,9 @@ async fn agent_mcp_scoped_primitives_materializer_and_bidirectional_cli_ir() {
     // uncommitted `out/bundle.txt` on `main` + `agent-mcp` `merge` must NOT fail with `HEAD_MOVED`!
     let w_tpl = single_agent_worker("merger_pod", &[], small_quota());
     let graph = GraphDefinition {
+        edges: Vec::new(),
+        images: Vec::new(),
+        layers: BTreeMap::new(),
         name: "mcp-merge-e2e".into(),
         alias: None,
         description: String::new(),
@@ -1986,6 +2079,7 @@ async fn agent_mcp_scoped_primitives_materializer_and_bidirectional_cli_ir() {
                 required_outputs: BTreeSet::from(["bundle".into()]),
                 description: "materialize relative file via WorkspaceMaterializer".into(),
                 verifier: None,
+                verifier_ref: None,
             },
             start_gate: None,
             workers: vec![w_tpl],
@@ -2080,6 +2174,7 @@ async fn orthogonal_package_registry_runtime_profile_and_artifact_export_e2e() {
     let prof = RuntimeProfile {
         backend: "mock".into(),
         model: None,
+        reasoning_effort: None,
     };
     prof.save(&ag_home, true).unwrap();
 
@@ -2211,6 +2306,9 @@ Write `out/release_bundle.txt` and seal with `merge`.
     // Simulate a completed `create-sop` Run whose `package_archive` output holds `release-guard.tar.gz`
     let client = CoreClient::new(&sys.server.endpoint, "pub-tok", Duration::from_secs(5)).unwrap();
     let gen_graph = GraphDefinition {
+        edges: Vec::new(),
+        images: Vec::new(),
+        layers: BTreeMap::new(),
         name: "create-sop-sim".into(),
         alias: None,
         description: String::new(),
@@ -2226,6 +2324,7 @@ Write `out/release_bundle.txt` and seal with `merge`.
                 required_outputs: BTreeSet::from(["package_archive".into()]),
                 description: "emit tar.gz".into(),
                 verifier: None,
+                verifier_ref: None,
             },
             start_gate: None,
             workers: vec![single_agent_worker("builder", &[], small_quota())],
@@ -2549,6 +2648,9 @@ async fn stateless_adapter_centralized_turn_records_tool_audit_and_simple_expand
     ];
 
     let graph = GraphDefinition {
+        edges: Vec::new(),
+        images: Vec::new(),
+        layers: BTreeMap::new(),
         name: "central-state-e2e".into(),
         alias: None,
         description: String::new(),
@@ -2564,6 +2666,7 @@ async fn stateless_adapter_centralized_turn_records_tool_audit_and_simple_expand
                 required_outputs: BTreeSet::from(["report".into()]),
                 description: "centralized TurnRecord + UTF-8 path + simple expand".into(),
                 verifier: None,
+                verifier_ref: None,
             },
             start_gate: None,
             workers: vec![root_tpl],
@@ -2900,6 +3003,9 @@ async fn large_binary_artifacts_wall_timeouts_post_verify_outputs_and_event_tail
     };
     let stuck_tpl = single_agent_worker("stuck_pod", &[], tight_wall_quota);
     let stuck_graph = GraphDefinition {
+        edges: Vec::new(),
+        images: Vec::new(),
+        layers: BTreeMap::new(),
         name: "wall-timeout-test".into(),
         alias: None,
         description: String::new(),
@@ -2970,6 +3076,9 @@ async fn large_binary_artifacts_wall_timeouts_post_verify_outputs_and_event_tail
         .mounts
         .insert(".genome/spec/verify_hang.py".into(), hang_vfy);
     let hang_graph = GraphDefinition {
+        edges: Vec::new(),
+        images: Vec::new(),
+        layers: BTreeMap::new(),
         name: "vfy-timeout-test".into(),
         alias: None,
         description: String::new(),
@@ -2985,6 +3094,7 @@ async fn large_binary_artifacts_wall_timeouts_post_verify_outputs_and_event_tail
                 required_outputs: BTreeSet::from(["out".into()]),
                 description: "verifier hangs".into(),
                 verifier: Some("spec/verify_hang.py".into()),
+                verifier_ref: None,
             },
             start_gate: None,
             workers: vec![hang_tpl],
@@ -3057,6 +3167,9 @@ async fn large_binary_artifacts_wall_timeouts_post_verify_outputs_and_event_tail
         .mounts
         .insert(".genome/spec/verify_bundle.py".into(), strict_vfy);
     let toctou_graph = GraphDefinition {
+        edges: Vec::new(),
+        images: Vec::new(),
+        layers: BTreeMap::new(),
         name: "post-verify-outputs".into(),
         alias: None,
         description: String::new(),
@@ -3078,6 +3191,7 @@ async fn large_binary_artifacts_wall_timeouts_post_verify_outputs_and_event_tail
                 required_outputs: BTreeSet::from(["bundle".into()]),
                 description: "must publish verified version B, never pre-merge version A".into(),
                 verifier: Some("spec/verify_bundle.py".into()),
+                verifier_ref: None,
             },
             start_gate: None,
             workers: vec![toctou_tpl],
@@ -3240,6 +3354,600 @@ async fn large_binary_artifacts_wall_timeouts_post_verify_outputs_and_event_tail
         proj.recent_events.last().map(|e| e.summary.as_str()),
         Some("tail-marker-210")
     );
+
+    sys.server.shutdown();
+}
+
+#[tokio::test]
+async fn verifier_trust_boundary_stateless_turns_codex_isolation_and_cached_usage_e2e() {
+    use agentgenome::adapter::{
+        codex_disables_shell, codex_needs_readonly_fs_mcp, materialize_sanitized_codex_home,
+    };
+    use agentgenome::cli::agent_mcp::{AgentPodEnv, filtered_tool_schemas, handle_agent_rpc};
+    use agentgenome::core::controller::LocalWorktreeMaterializer;
+    use agentgenome::core::protocol::compiler::compile_package_with_effort;
+    use agentgenome::core::protocol::entities::{DesiredRunState, SessionMode};
+    use serde_json::json;
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. R2: Sanitized CODEX_HOME strips host AGENTS.md, skills/, plugins/, rules/, [mcp_servers*],
+    //        [plugins*], [hooks*], and ambient model_reasoning_effort while preserving auth.json
+    //        and custom [model_providers.*] endpoints!
+    let polluted_codex = tmp.path().join("polluted-codex");
+    fs::create_dir_all(polluted_codex.join("skills/leak-skill")).unwrap();
+    fs::create_dir_all(polluted_codex.join("plugins/basic-memory")).unwrap();
+    fs::create_dir_all(polluted_codex.join("rules")).unwrap();
+    fs::write(polluted_codex.join("AGENTS.md"), "# HOST LEAK RULES\n").unwrap();
+    fs::write(polluted_codex.join("auth.json"), "{\"token\":\"ok\"}\n").unwrap();
+    fs::write(
+        polluted_codex.join("models_cache.json"),
+        "{\"models\":[]}\n",
+    )
+    .unwrap();
+    fs::write(
+        polluted_codex.join("config.toml"),
+        r#"model = "host-default-model"
+model_reasoning_effort = "high"
+model_provider = "custom_lab" # inline comment on top key
+
+[model_providers.custom_lab] # inline comment on kept table
+name = "Custom Lab"
+base_url = "https://lab.example/v1"
+env_key = "LAB_API_KEY"
+
+[mcp_servers.agentgenome] # inline comment must NOT defeat stripping!
+command = "/usr/local/bin/agentgenome"
+args = ["mcp"]
+
+[[model_providers]] # array-of-tables must NOT be confused with [model_providers]
+bogus = "drop-me"
+
+[plugins."codex@basic-memory"]
+enabled = true
+
+[hooks.state."codex@basic-memory:session_start"]
+trusted_hash = "abc"
+"#,
+    )
+    .unwrap();
+
+    let clean_codex = tmp.path().join("clean-codex");
+    materialize_sanitized_codex_home(Some(&polluted_codex), &clean_codex).unwrap();
+    assert!(!clean_codex.join("AGENTS.md").exists());
+    assert!(!clean_codex.join("skills").exists());
+    assert!(!clean_codex.join("plugins").exists());
+    assert!(!clean_codex.join("rules").exists());
+    assert!(clean_codex.join("auth.json").exists());
+    assert!(clean_codex.join("models_cache.json").exists());
+    let sanitized_toml = fs::read_to_string(clean_codex.join("config.toml")).unwrap();
+    assert!(sanitized_toml.contains("model_provider = \"custom_lab\""));
+    assert!(sanitized_toml.contains("[model_providers.custom_lab]"));
+    assert!(sanitized_toml.contains("base_url = \"https://lab.example/v1\""));
+    assert!(!sanitized_toml.contains("mcp_servers"));
+    assert!(!sanitized_toml.contains("drop-me"));
+    assert!(!sanitized_toml.contains("basic-memory"));
+    assert!(!sanitized_toml.contains("model_reasoning_effort"));
+    assert!(!sanitized_toml.contains("host-default-model"));
+
+    // 2. R2 + R3: Codex CLI flags for stateless + reasoning_effort + read-only host_tools,
+    //             plus worktree-jailed read_worktree_file / list_worktree_files MCP tools!
+    let ro_wt = tmp.path().join("ro-wt");
+    fs::create_dir_all(ro_wt.join("inputs")).unwrap();
+    fs::write(ro_wt.join("inputs/spec.txt"), "hello-ro\n").unwrap();
+    fs::write(tmp.path().join("outside-secret.txt"), "top-secret\n").unwrap();
+
+    let ro_spec = ContainerStartSpec {
+        run_id: "r-ro".into(),
+        node_id: "r-ro:n1".into(),
+        worker_id: "r-ro:n1:w1".into(),
+        agent_id: "r-ro:n1:w1:auditor".into(),
+        agent_ref: "agent:auditor".into(),
+        model: Some("gpt-6.1-sol".into()),
+        reasoning_effort: Some("low".into()),
+        session_mode: SessionMode::Stateless,
+        instructions: "audit only".into(),
+        worktree_path: ro_wt.display().to_string(),
+        allow_shell: false,
+        host_tools: vec!["Read".into(), "Grep".into()],
+        granted_tools: vec!["diff".into()],
+        bootstrap: agentgenome::core::protocol::primitives::AgentBootstrapBundle {
+            run_id: "r-ro".into(),
+            node_id: "r-ro:n1".into(),
+            worker_id: "r-ro:n1:w1".into(),
+            agent_id: "r-ro:n1:w1:auditor".into(),
+            worker_goal: "audit".into(),
+            mount_branch: "main".into(),
+            worktree_path: ro_wt.display().to_string(),
+            pod_peers: Vec::new(),
+            write_paths: Vec::new(),
+            io_inputs: vec!["inputs/spec.txt".into()],
+            io_outputs: Vec::new(),
+            is_merger: false,
+            node_required_outputs: Vec::new(),
+            memory_map: Vec::new(),
+        },
+        tool_endpoint: Some("http://127.0.0.1:18731".into()),
+        tool_token: Some("tok".into()),
+    };
+    assert!(codex_disables_shell(&ro_spec));
+    assert!(codex_needs_readonly_fs_mcp(&ro_spec));
+
+    let codex_drv = CliDriver {
+        vendor: CliVendor::Codex,
+        executable: "codex".into(),
+        model: None,
+    };
+    let ro_turn = TurnInput {
+        delivery_seq: 1,
+        messages: Vec::new(),
+        rendered_prompt: "audit".into(),
+        session_ref: None,
+    };
+    let ro_launch = codex_drv
+        .build_launch(&ro_spec, &ro_turn, None, None)
+        .unwrap();
+    assert!(
+        ro_launch
+            .args
+            .contains(&"model_reasoning_effort=\"low\"".to_string())
+    );
+    assert!(ro_launch.args.contains(&"--ephemeral".to_string()));
+    assert!(ro_launch.args.contains(&"--ignore-rules".to_string()));
+    assert!(ro_launch.args.contains(&"shell_tool".to_string()));
+    assert!(ro_launch.args.contains(&"unified_exec".to_string()));
+    assert!(!ro_launch.args.contains(&"resume".to_string()));
+
+    // Verify Resumable mode omits `--ephemeral` on Turn 1 so session persists for Turn 2 `resume`
+    let mut resumable_spec = ro_spec.clone();
+    resumable_spec.session_mode = SessionMode::Resumable;
+    let res_t1 = codex_drv
+        .build_launch(&resumable_spec, &ro_turn, None, None)
+        .unwrap();
+    assert!(!res_t1.args.contains(&"--ephemeral".to_string()));
+    let res_t2 = codex_drv
+        .build_launch(&resumable_spec, &ro_turn, Some("sess-42"), None)
+        .unwrap();
+    let ignore_idx = res_t2
+        .args
+        .iter()
+        .position(|a| a == "--ignore-rules")
+        .unwrap();
+    let resume_idx = res_t2.args.iter().position(|a| a == "resume").unwrap();
+    assert!(
+        ignore_idx < resume_idx,
+        "--ignore-rules must precede `resume` subcommand"
+    );
+    assert!(res_t2.args.contains(&"sess-42".to_string()));
+
+    // Verify jailed `read_worktree_file` & `list_worktree_files` allow inside worktree and block `../`
+    let ro_env = AgentPodEnv {
+        endpoint: "http://127.0.0.1:9".into(),
+        token: "tok".into(),
+        worktree: ro_wt.clone(),
+        mount_branch: "main".into(),
+        granted_tools: BTreeSet::from([
+            "diff".into(),
+            "read_worktree_file".into(),
+            "list_worktree_files".into(),
+        ]),
+    };
+    let tool_names: Vec<String> = filtered_tool_schemas(&ro_env)
+        .into_iter()
+        .filter_map(|v| v.get("name").and_then(|s| s.as_str()).map(str::to_owned))
+        .collect();
+    assert!(tool_names.contains(&"read_worktree_file".to_string()));
+    assert!(tool_names.contains(&"list_worktree_files".to_string()));
+
+    let ok_read = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "read_worktree_file",
+                "arguments": { "path": "inputs/spec.txt" }
+            }
+        }),
+        &ro_env,
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_read["result"]["isError"], false);
+    assert_eq!(
+        ok_read["result"]["structuredContent"]["content"],
+        "hello-ro\n"
+    );
+
+    let escape_read = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "read_worktree_file",
+                "arguments": { "path": "../outside-secret.txt" }
+            }
+        }),
+        &ro_env,
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(escape_read["result"]["isError"], true);
+
+    // Block `.git` metadata exposure and intra-worktree symlink loops (`sub/loop -> ..`)!
+    fs::write(ro_wt.join(".git"), "gitdir: /host/internal/pods/gitdir\n").unwrap();
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(ro_wt.join("sub")).unwrap();
+        std::os::unix::fs::symlink("..", ro_wt.join("sub/loop")).unwrap();
+    }
+    let git_read = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "read_worktree_file",
+                "arguments": { "path": ".git" }
+            }
+        }),
+        &ro_env,
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(git_read["result"]["isError"], true);
+    let listed = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "list_worktree_files",
+                "arguments": {}
+            }
+        }),
+        &ro_env,
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["result"]["isError"], false);
+    assert_eq!(
+        listed["result"]["structuredContent"]["files"],
+        json!(["inputs/spec.txt"])
+    );
+
+    // Also verify Claude/Qoder `cache_read_input_tokens` normalizes `input_tokens >= cached_input_tokens`!
+    let claude_line = r#"{"type":"result","usage":{"input_tokens":500,"cache_read_input_tokens":4000,"cache_creation_input_tokens":200,"output_tokens":300}}"#;
+    let cl_events = codex_drv.parse_event_lines(claude_line);
+    let (cl_obs, _) = fold_events(&cl_events, false, false, None, None, None);
+    assert_eq!(cl_obs.usage.input_tokens, Some(4_700));
+    assert_eq!(cl_obs.usage.cached_input_tokens, Some(4_000));
+    assert_eq!(cl_obs.usage.uncached_input_tokens(), Some(700));
+    assert_eq!(cl_obs.usage.output_tokens, Some(300));
+    assert_eq!(cl_obs.usage.tokens, Some(5_000));
+
+    // 3. R4: Structured cached vs. uncached vs. reasoning token accounting from real Codex JSONL
+    let codex_jsonl = [
+        r#"{"type":"thread.started","thread_id":"thr-stateless-1"}"#,
+        r#"{"type":"turn.completed","usage":{"input_tokens":372978,"cached_input_tokens":295552,"output_tokens":1094,"reasoning_output_tokens":8}}"#,
+    ];
+    let mut c_events = Vec::new();
+    for line in codex_jsonl {
+        c_events.extend(codex_drv.parse_event_lines(line));
+    }
+    let (c_obs, _) = fold_events(&c_events, false, false, None, None, None);
+    assert_eq!(c_obs.usage.provider_calls, Some(1));
+    assert_eq!(c_obs.usage.tokens, Some(374_072));
+    assert_eq!(c_obs.usage.input_tokens, Some(372_978));
+    assert_eq!(c_obs.usage.cached_input_tokens, Some(295_552));
+    assert_eq!(c_obs.usage.uncached_input_tokens(), Some(77_426));
+    assert_eq!(c_obs.usage.output_tokens, Some(1_094));
+    assert_eq!(c_obs.usage.reasoning_tokens, Some(8));
+
+    // 4. R5 + R1 E2E: Compiled SOP package executes `verifier_ref` OUTSIDE Agent's readable worktree,
+    //    keeps verifier preview visible in `/trace/live`, and runs Turn 2 repair statelessly (`session_ref == None`)
+    //    with `# Current Worktree Changes` + clipped `VERIFIER_FAILED` feedback!
+    let pkg_dir = tmp.path().join("isolated-verifier-pkg");
+    fs::create_dir_all(pkg_dir.join("agents")).unwrap();
+    fs::create_dir_all(pkg_dir.join("spec")).unwrap();
+    fs::create_dir_all(pkg_dir.join("tests/case1")).unwrap();
+    fs::write(pkg_dir.join("tests/case1/task.txt"), "go\n").unwrap();
+    fs::write(
+        pkg_dir.join("genome.yaml"),
+        r#"apiVersion: agentgenome.io/v1
+kind: Genome
+metadata:
+  name: verifier-isolation-sop
+  version: 0.1.0
+  description: "Proves verifier is hidden from Agent worktree and Turn 2 repairs statelessly"
+spec:
+  quota:
+    maxProviderCalls: 10
+    maxToolCalls: 20
+    maxTokens: 50000
+    maxWallSecs: 60
+    maxDepth: 2
+  maxParallelPods: 1
+  io:
+    inputs: [task]
+    outputs:
+      plan: { fromNode: solve_plan, key: plan }
+  nodes:
+    - id: solve_plan
+      inputs:
+        task: { fromRunInput: task }
+      contract:
+        description: "Verified travel plan"
+        requiredOutputs: [plan]
+        verifier: spec/verify_secret_judge.py
+      joinRule: all
+      workers:
+        - id: solver_pod
+          goal: "write valid out/plan.txt"
+          quota:
+            maxProviderCalls: 6
+            maxToolCalls: 12
+            maxTokens: 30000
+            maxWallSecs: 30
+            maxDepth: 1
+          permissions:
+            allowedTools: [merge]
+            allowShell: true
+            allowExpand: false
+            allowMerge: true
+          routing:
+            entryAgents: [solver]
+            mergers: [solver]
+          agents:
+            - name: solver
+              ref: agents/solver.md
+              mountBranch: feat-solver
+"#,
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("agents/solver.md"),
+        r#"---
+name: solver
+role: author
+host_tools: [Read, Write, Bash]
+primitives: [merge]
+write_paths: ["out/plan.txt"]
+io:
+  inputs: [inputs/task]
+  outputs: [out/plan.txt]
+---
+Solve `out/plan.txt` and call `merge` with `seal_pod: true`.
+"#,
+    )
+    .unwrap();
+    // Secret judge checks a token that the Agent must NOT be able to `cat` from `.genome/spec/`!
+    // Also emits >4500 chars on failure to verify clean 4000-char feedback clipping.
+    fs::write(
+        pkg_dir.join("spec/verify_secret_judge.py"),
+        r#"import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+assert not (root / ".genome" / "spec" / "verify_secret_judge.py").exists(), "LEAKED INTO WORKTREE"
+txt = (root / "out" / "plan.txt").read_text()
+if "VALID_CLOCK_ORDER" not in txt:
+    noise = "X" * 4500
+    sys.exit(f"missing VALID_CLOCK_ORDER | {noise} | END_MARKER")
+"#,
+    )
+    .unwrap();
+
+    let compiled =
+        compile_package_with_effort(&pkg_dir, Some("mock"), Some("gpt-6.2-astra"), Some("ultra"))
+            .unwrap();
+    assert_eq!(compiled.reasoning_effort.as_deref(), Some("ultra"));
+    assert!(compiled.graph.nodes[0].contract.verifier_ref.is_some());
+    assert!(
+        !compiled.graph.nodes[0].workers[0]
+            .mounts
+            .contains_key(".genome/spec/verify_secret_judge.py"),
+        "verifier must NEVER be mounted into WorkerTemplate.mounts"
+    );
+
+    let mock = Arc::new(MockRuntime::default());
+    let mut extra: BTreeMap<String, Arc<dyn AgentRuntime>> = BTreeMap::new();
+    extra.insert("mock".into(), Arc::clone(&mock) as Arc<dyn AgentRuntime>);
+    let sys = launch_system(BootstrapConfig {
+        data_dir: tmp.path().join("srv"),
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        publisher_token: "pub-tok".into(),
+        extra_runtimes: extra,
+    })
+    .await
+    .unwrap();
+    let client = CoreClient::new(&sys.server.endpoint, "pub-tok", Duration::from_secs(5)).unwrap();
+    for (_, bytes) in &compiled.blobs {
+        client
+            .put_artifact(bytes, "application/octet-stream")
+            .await
+            .unwrap();
+    }
+    let task_art = client.put_artifact(b"go\n", "text/plain").await.unwrap();
+    let draft = client
+        .create_draft_run(
+            compiled.graph,
+            BTreeMap::from([("task".into(), task_art)]),
+            "r5-r1-e2e",
+        )
+        .await
+        .unwrap();
+    let rid = draft.meta.id.clone();
+    let wid = format!("{rid}:solve_plan:solver_pod");
+    let aid = format!("{wid}:solver");
+
+    // Human `/trace/live` projection MUST still preview `[control-plane]/spec/verify_secret_judge.py`!
+    let draft_live = sys.trace.live_metrics(&rid).unwrap();
+    assert!(
+        draft_live.workers[0].mounts.is_empty(),
+        "Pod worktree mounts list must be empty"
+    );
+    assert!(
+        draft_live.workers[0].mount_files.iter().any(|mf| {
+            mf.path == "[control-plane]/spec/verify_secret_judge.py"
+                && mf
+                    .preview
+                    .as_deref()
+                    .is_some_and(|p| p.contains("VALID_CLOCK_ORDER"))
+        }),
+        "Human Inspector in /trace/live must still preview control-plane verifier source"
+    );
+
+    // Start Run -> Turn 1 writes invalid plan -> Verifier runs outside worktree, rejects, unlinks temp file!
+    mock.inner.lock().unwrap().active_agents.insert(aid.clone());
+    client
+        .set_run_desired(&rid, DesiredRunState::Running, draft.meta.revision)
+        .await
+        .unwrap();
+    wait_until(|| {
+        sys.api
+            .get_agent(&aid)
+            .map(|a| a.status.phase == AgentPhase::Active)
+            .unwrap_or(false)
+    })
+    .await;
+
+    let started = mock.inner.lock().unwrap().started[&aid].clone();
+    assert_eq!(started.reasoning_effort.as_deref(), Some("ultra"));
+    assert_eq!(started.session_mode, SessionMode::Stateless);
+    let wt_path = PathBuf::from(&started.worktree_path);
+    let pod_dir = PathBuf::from(
+        sys.api
+            .get_worker(&wid)
+            .unwrap()
+            .status
+            .namespace_dir
+            .unwrap(),
+    );
+    assert!(
+        !wt_path.join(".genome/spec/verify_secret_judge.py").exists(),
+        "Agent worktree must NOT contain verifier script"
+    );
+    assert!(
+        !pod_dir
+            .join("shared/.genome/spec/verify_secret_judge.py")
+            .exists(),
+        "Pod shared main worktree must NOT contain verifier script"
+    );
+
+    fs::create_dir_all(wt_path.join("out")).unwrap();
+    fs::write(wt_path.join("out/plan.txt"), b"BAD_ORDER\n").unwrap();
+    let solver_env = AgentPodEnv {
+        endpoint: started.tool_endpoint.unwrap(),
+        token: started.tool_token.unwrap(),
+        worktree: wt_path.clone(),
+        mount_branch: "feat-solver".into(),
+        granted_tools: BTreeSet::from(["merge".into()]),
+    };
+    let t1_merge = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "merge",
+                "arguments": {
+                    "summary": "turn 1 invalid plan",
+                    "output_files": { "plan": "out/plan.txt" },
+                    "seal_pod": true
+                }
+            }
+        }),
+        &solver_env,
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(t1_merge["result"]["isError"], false);
+
+    // Hold the repair turn until it submits its own merge. An immediately Idle
+    // mock could otherwise trigger a third, unsealed nudge before we assert.
+    {
+        let mut st = mock.inner.lock().unwrap();
+        st.hold_next_delivery.insert(aid.clone());
+        st.active_agents.remove(&aid);
+    }
+    wait_until(|| {
+        mock.inner
+            .lock()
+            .unwrap()
+            .turn_sessions
+            .get(&aid)
+            .is_some_and(|v| v.len() >= 2)
+    })
+    .await;
+
+    // Ensure no `.vfy_src*_verifier.py` temp script was left behind in `pod_dir`
+    let leftover_temp = fs::read_dir(&pod_dir)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().ends_with("_verifier.py"));
+    assert!(!leftover_temp, "temporary verifier script must be unlinked");
+
+    // R1 proof: Turn 2 under default `SessionMode::Stateless` received `session_ref == None`
+    // AND `# Current Worktree Changes` + clipped (< 4200 chars, preserving head & END_MARKER) feedback!
+    {
+        let st = mock.inner.lock().unwrap();
+        let sessions = &st.turn_sessions[&aid];
+        assert_eq!(
+            sessions,
+            &vec![None, None],
+            "Stateless mode must pass session_ref=None on Turn 2 instead of resuming Turn 1's failed session"
+        );
+        let t2_prompt = &st.prompts[&aid][1];
+        assert!(t2_prompt.contains("# Current Worktree Changes"));
+        assert!(t2_prompt.contains("modified: out/plan.txt"));
+        assert!(t2_prompt.contains("missing VALID_CLOCK_ORDER"));
+        assert!(t2_prompt.contains("...[truncated "));
+        assert!(t2_prompt.contains("END_MARKER"));
+    }
+
+    let ag_t2 = sys.api.get_agent(&aid).unwrap();
+    assert_eq!(ag_t2.status.turns.len(), 2);
+    assert_eq!(
+        ag_t2.status.turns[1].reasoning_effort.as_deref(),
+        Some("ultra")
+    );
+
+    // Turn 2 fixes `out/plan.txt` and seals Pod cleanly!
+    fs::write(wt_path.join("out/plan.txt"), b"VALID_CLOCK_ORDER\n").unwrap();
+    let t2_merge = handle_agent_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "merge",
+                "arguments": {
+                    "summary": "turn 2 repaired plan",
+                    "output_files": { "plan": "out/plan.txt" },
+                    "seal_pod": true
+                }
+            }
+        }),
+        &solver_env,
+        &LocalWorktreeMaterializer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(t2_merge["result"]["isError"], false);
+    mock.inner.lock().unwrap().active_agents.remove(&aid);
+
+    wait_until(|| {
+        sys.api
+            .get_run(&rid)
+            .map(|r| r.status.phase == RunPhase::Succeeded)
+            .unwrap_or(false)
+    })
+    .await;
 
     sys.server.shutdown();
 }

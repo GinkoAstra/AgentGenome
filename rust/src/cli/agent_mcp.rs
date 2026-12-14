@@ -8,7 +8,9 @@
 
 use crate::core::client::CoreClient;
 use crate::core::controller::LocalWorktreeMaterializer;
-use crate::core::protocol::entities::{AgentTemplate, JoinRule, PodRoutingPolicy, WorkerTemplate};
+use crate::core::protocol::entities::{
+    AgentTemplate, JoinRule, PodRoutingPolicy, SessionMode, WorkerTemplate,
+};
 use crate::core::protocol::model::{ArtifactRef, PermissionSet, Quota};
 use crate::core::protocol::ports::WorkspaceMaterializer;
 use crate::core::protocol::primitives::{MentionTarget, SignalImpact};
@@ -119,25 +121,45 @@ pub async fn handle_agent_rpc(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match execute_container_tool(env, materializer, name, &args).await {
-                Ok(out) => {
-                    let val = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
-                    Ok(json!({
+            if matches!(name, "read_worktree_file" | "list_worktree_files") {
+                match execute_readonly_worktree_tool(env, name, &args) {
+                    Ok(val) => Ok(json!({
                         "content": [{
                             "type": "text",
                             "text": serde_json::to_string_pretty(&val).unwrap_or_default()
                         }],
                         "structuredContent": val,
                         "isError": false
-                    }))
+                    })),
+                    Err(err) => Ok(json!({
+                        "content": [{
+                            "type": "text",
+                            "text": format!("error ({:?}): {}", err.code, err.message)
+                        }],
+                        "isError": true
+                    })),
                 }
-                Err(err) => Ok(json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("error ({:?}): {}", err.code, err.message)
-                    }],
-                    "isError": true
-                })),
+            } else {
+                match execute_container_tool(env, materializer, name, &args).await {
+                    Ok(out) => {
+                        let val = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
+                        Ok(json!({
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::to_string_pretty(&val).unwrap_or_default()
+                            }],
+                            "structuredContent": val,
+                            "isError": false
+                        }))
+                    }
+                    Err(err) => Ok(json!({
+                        "content": [{
+                            "type": "text",
+                            "text": format!("error ({:?}): {}", err.code, err.message)
+                        }],
+                        "isError": true
+                    })),
+                }
             }
         }
         other => Err((-32601, format!("method not found: `{other}`"))),
@@ -154,7 +176,7 @@ pub async fn handle_agent_rpc(
 }
 
 pub fn filtered_tool_schemas(env: &AgentPodEnv) -> Vec<Value> {
-    all_pod_tool_schemas()
+    let mut out: Vec<Value> = all_pod_tool_schemas()
         .into_iter()
         .filter(|schema| {
             schema
@@ -162,7 +184,155 @@ pub fn filtered_tool_schemas(env: &AgentPodEnv) -> Vec<Value> {
                 .and_then(Value::as_str)
                 .is_some_and(|n| env.allows(n))
         })
-        .collect()
+        .collect();
+    let targets: Vec<_> = env
+        .granted_tools
+        .iter()
+        .filter_map(|s| s.strip_prefix("invoke_sop:"))
+        .filter(|s| crate::core::protocol::entities::valid_sop_name(s))
+        .collect();
+    if !targets.is_empty() {
+        out.push(json!({"name":"invoke_sop","description":"Start an installed SOP. If wait is true, end this turn to receive its completion report.",
+        "inputSchema":{"type":"object","required":["package"],"properties":{
+            "package":{"type":"string","enum":targets},
+            "inputs":{"type":"object","additionalProperties":{"type":"string"}},
+            "wait":{"type":"boolean","default":false}}}}));
+    }
+    if env.granted_tools.contains("read_worktree_file") {
+        out.push(json!({
+            "name": "read_worktree_file",
+            "description": "Read a UTF-8 text file inside this container's read-only Pod worktree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Relative path inside the Pod worktree" }
+                },
+                "required": ["path"]
+            }
+        }));
+    }
+    if env.granted_tools.contains("list_worktree_files") {
+        out.push(json!({
+            "name": "list_worktree_files",
+            "description": "List relative file paths inside this container's read-only Pod worktree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prefix": { "type": "string", "description": "Optional relative directory prefix" }
+                }
+            }
+        }));
+    }
+    out
+}
+
+fn has_dot_git_component(p: &Path) -> bool {
+    p.components().any(|c| c.as_os_str() == ".git")
+}
+
+fn execute_readonly_worktree_tool(env: &AgentPodEnv, name: &str, args: &Value) -> Result<Value> {
+    if !env.granted_tools.contains(name) {
+        return Err(Error::unauthorized(format!(
+            "tool `{name}` is not granted to this container"
+        )));
+    }
+    let canon_wt = std::fs::canonicalize(&env.worktree)
+        .map_err(|e| Error::invalid(format!("worktree unavailable: {e}")))?;
+    match name {
+        "read_worktree_file" => {
+            let rel = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::invalid("missing `path`"))?;
+            if Path::new(rel).is_absolute() || has_dot_git_component(Path::new(rel)) {
+                return Err(Error::unauthorized("forbidden worktree path"));
+            }
+            let target = std::fs::canonicalize(canon_wt.join(rel))
+                .map_err(|e| Error::not_found(format!("`{rel}`: {e}")))?;
+            let Ok(rel_canon) = target.strip_prefix(&canon_wt) else {
+                return Err(Error::unauthorized("path escapes Pod worktree"));
+            };
+            if has_dot_git_component(rel_canon) {
+                return Err(Error::unauthorized("forbidden `.git` metadata access"));
+            }
+            let bytes = std::fs::read(&target)?;
+            let clipped = &bytes[..bytes.len().min(65_536)];
+            let text = String::from_utf8_lossy(clipped).into_owned();
+            Ok(json!({
+                "path": rel,
+                "size": bytes.len(),
+                "truncated": bytes.len() > 65_536,
+                "content": text
+            }))
+        }
+        "list_worktree_files" => {
+            let prefix = args
+                .get("prefix")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if Path::new(prefix).is_absolute() || has_dot_git_component(Path::new(prefix)) {
+                return Err(Error::unauthorized("forbidden worktree prefix"));
+            }
+            let start = if prefix.is_empty() {
+                canon_wt.clone()
+            } else {
+                std::fs::canonicalize(canon_wt.join(prefix))
+                    .map_err(|e| Error::not_found(format!("`{prefix}`: {e}")))?
+            };
+            let Ok(rel_start) = start.strip_prefix(&canon_wt) else {
+                return Err(Error::unauthorized("prefix escapes Pod worktree"));
+            };
+            if has_dot_git_component(rel_start) {
+                return Err(Error::unauthorized("forbidden `.git` metadata access"));
+            }
+            let mut files = Vec::new();
+            collect_worktree_files(&canon_wt, &start, &mut files);
+            files.sort();
+            Ok(json!({ "files": files }))
+        }
+        _ => Err(Error::not_found(name)),
+    }
+}
+
+fn collect_worktree_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    if out.len() >= 512 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= 512 {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        if p.file_name().and_then(|n| n.to_str()) == Some(".git") {
+            continue;
+        }
+        let Ok(canon) = std::fs::canonicalize(&p) else {
+            continue;
+        };
+        let Ok(rel) = canon.strip_prefix(root) else {
+            continue;
+        };
+        if has_dot_git_component(rel) {
+            continue;
+        }
+        if ft.is_dir() {
+            collect_worktree_files(root, &canon, out);
+        } else if ft.is_file() {
+            out.push(rel.to_string_lossy().into_owned());
+        }
+    }
 }
 
 fn all_pod_tool_schemas() -> Vec<Value> {
@@ -326,6 +496,16 @@ pub async fn execute_container_tool(
     let client = CoreClient::new(&env.endpoint, &env.token, Duration::from_secs(15))?;
 
     let call = match tool_name {
+        "invoke_sop" => AgentToolCall::InvokeSop {
+            package: args["package"]
+                .as_str()
+                .ok_or_else(|| Error::invalid("missing package"))?
+                .into(),
+            inputs: serde_json::from_value(args.get("inputs").cloned().unwrap_or(json!({})))
+                .map_err(|e| Error::invalid(e.to_string()))?,
+            wait: serde_json::from_value(args.get("wait").cloned().unwrap_or(json!(false)))
+                .map_err(|e| Error::invalid(e.to_string()))?,
+        },
         "diff" => {
             let base_ref = args
                 .get("base_ref")
@@ -785,6 +965,8 @@ async fn compile_simple_expand_children(
                 backend_ref: ctx.backend_ref.clone(),
                 agent_ref: "agent:expanded".into(),
                 model: ctx.model.clone(),
+                reasoning_effort: ctx.reasoning_effort.clone(),
+                session_mode: ctx.session_mode,
                 instructions: instr,
                 mount_branch: "main".into(),
                 host_tools: h_tools,
@@ -805,6 +987,8 @@ struct ParentExpandContext {
     parent_perms: PermissionSet,
     backend_ref: String,
     model: Option<String>,
+    reasoning_effort: Option<String>,
+    session_mode: SessionMode,
     host_tools: Vec<String>,
     write_paths: Vec<String>,
 }
@@ -893,6 +1077,8 @@ fn extract_parent_context(
                 .unwrap_or_default();
             let mut backend_ref = "qoder".to_owned();
             let mut model: Option<String> = None;
+            let mut reasoning_effort: Option<String> = None;
+            let mut session_mode = SessionMode::default();
             let mut host_tools: Vec<String> = Vec::new();
             let mut write_paths: Vec<String> = Vec::new();
             if let Some(ags) = wn.get("agents").and_then(Value::as_array) {
@@ -905,6 +1091,15 @@ fn extract_parent_context(
                             .pointer("/spec/model")
                             .and_then(Value::as_str)
                             .map(str::to_owned);
+                        reasoning_effort = a
+                            .pointer("/spec/reasoning_effort")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        session_mode = a
+                            .pointer("/spec/session_mode")
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok())
+                            .unwrap_or_default();
                         host_tools = a
                             .pointer("/spec/host_tools")
                             .cloned()
@@ -923,6 +1118,8 @@ fn extract_parent_context(
                 parent_perms,
                 backend_ref,
                 model,
+                reasoning_effort,
+                session_mode,
                 host_tools,
                 write_paths,
             });

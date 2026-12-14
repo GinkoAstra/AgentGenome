@@ -51,18 +51,6 @@ impl<D: VendorDriver> SharedAgentRuntime<D> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn slug(id: &str) -> String {
-        id.chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect()
-    }
-
     fn read_events(&self, path: &Path) -> Vec<AgentEvent> {
         let Ok(raw) = fs::read_to_string(path) else {
             return Vec::new();
@@ -79,83 +67,99 @@ impl<D: VendorDriver> SharedAgentRuntime<D> {
             })
             .collect()
     }
-
-    fn prepare_tool_mount(&self, spec: &ContainerStartSpec) -> Result<Option<ToolMcpMount>> {
-        let (Some(ep), Some(tok)) = (spec.tool_endpoint.as_deref(), spec.tool_token.as_deref())
-        else {
-            return Ok(None);
-        };
-        if spec.granted_tools.is_empty() {
-            return Ok(None);
-        }
-        let Ok(exe) = std::env::current_exe() else {
-            return Ok(None);
-        };
-        let server_name = "agentgenome_pod".to_owned();
-        let args = vec!["agent-mcp".to_owned()];
-        let env = BTreeMap::from([
-            ("AGENTGENOME_ENDPOINT".into(), ep.to_owned()),
-            ("AGENTGENOME_TOKEN".into(), tok.to_owned()),
-            ("AGENTGENOME_RUN_ID".into(), spec.run_id.as_str().to_owned()),
-            (
-                "AGENTGENOME_NODE_ID".into(),
-                spec.node_id.as_str().to_owned(),
-            ),
-            (
-                "AGENTGENOME_WORKER_ID".into(),
-                spec.worker_id.as_str().to_owned(),
-            ),
-            (
-                "AGENTGENOME_AGENT_ID".into(),
-                spec.agent_id.as_str().to_owned(),
-            ),
-            (
-                "AGENTGENOME_WORKTREE".into(),
-                spec.worktree_path.as_str().to_owned(),
-            ),
-            (
-                "AGENTGENOME_MOUNT_BRANCH".into(),
-                spec.bootstrap.mount_branch.as_str().to_owned(),
-            ),
-            (
-                "AGENTGENOME_GRANTED_TOOLS".into(),
-                spec.granted_tools.join(","),
-            ),
-        ]);
-        let mcp_config_file = self
-            .state_root
-            .join(format!("{}.mcp.json", Self::slug(&spec.agent_id)));
-        let cfg_json = serde_json::json!({
-            "mcpServers": {
-                &server_name: {
-                    "type": "stdio",
-                    "command": exe.display().to_string(),
-                    "args": &args,
-                    "env": &env,
-                }
+}
+fn slug(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
             }
-        });
-        let body = serde_json::to_string_pretty(&cfg_json)
-            .map_err(|e| Error::internal(format!("serialize pod mcp config: {e}")))?;
-        let mut opts = OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&mcp_config_file)?;
-        f.write_all(body.as_bytes())?;
-        f.write_all(b"\n")?;
+        })
+        .collect()
+}
 
-        Ok(Some(ToolMcpMount {
-            server_name,
-            executable: exe,
-            args,
-            env,
-            mcp_config_file,
-        }))
+pub(crate) fn tool_mount(
+    state_root: &Path,
+    driver: &str,
+    spec: &ContainerStartSpec,
+) -> Result<Option<ToolMcpMount>> {
+    let (Some(ep), Some(tok)) = (spec.tool_endpoint.as_deref(), spec.tool_token.as_deref()) else {
+        return Ok(None);
+    };
+    let need_codex_ro_fs =
+        driver == "codex" && crate::adapter::drivers::codex_needs_readonly_fs_mcp(spec);
+    if spec.granted_tools.is_empty() && !need_codex_ro_fs {
+        return Ok(None);
     }
+    let Ok(exe) = std::env::current_exe() else {
+        return Ok(None);
+    };
+    let server_name = "agentgenome_pod".to_owned();
+    let args = vec!["agent-mcp".to_owned()];
+    let mut mcp_tools = spec.granted_tools.clone();
+    if need_codex_ro_fs {
+        mcp_tools.push("read_worktree_file".into());
+        mcp_tools.push("list_worktree_files".into());
+    }
+    let env = BTreeMap::from([
+        ("AGENTGENOME_ENDPOINT".into(), ep.to_owned()),
+        ("AGENTGENOME_TOKEN".into(), tok.to_owned()),
+        ("AGENTGENOME_RUN_ID".into(), spec.run_id.as_str().to_owned()),
+        (
+            "AGENTGENOME_NODE_ID".into(),
+            spec.node_id.as_str().to_owned(),
+        ),
+        (
+            "AGENTGENOME_WORKER_ID".into(),
+            spec.worker_id.as_str().to_owned(),
+        ),
+        (
+            "AGENTGENOME_AGENT_ID".into(),
+            spec.agent_id.as_str().to_owned(),
+        ),
+        (
+            "AGENTGENOME_WORKTREE".into(),
+            spec.worktree_path.as_str().to_owned(),
+        ),
+        (
+            "AGENTGENOME_MOUNT_BRANCH".into(),
+            spec.bootstrap.mount_branch.as_str().to_owned(),
+        ),
+        ("AGENTGENOME_GRANTED_TOOLS".into(), mcp_tools.join(",")),
+    ]);
+    let mcp_config_file = state_root.join(format!("{}.mcp.json", slug(&spec.agent_id)));
+    let cfg_json = serde_json::json!({
+        "mcpServers": {
+            &server_name: {
+                "type": "stdio",
+                "command": exe.display().to_string(),
+                "args": &args,
+                "env": &env,
+            }
+        }
+    });
+    let body = serde_json::to_string_pretty(&cfg_json)
+        .map_err(|e| Error::internal(format!("serialize pod mcp config: {e}")))?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&mcp_config_file)?;
+    f.write_all(body.as_bytes())?;
+    f.write_all(b"\n")?;
+
+    Ok(Some(ToolMcpMount {
+        server_name,
+        executable: exe,
+        args,
+        env,
+        mcp_config_file,
+    }))
 }
 
 #[derive(Default)]
@@ -189,7 +193,24 @@ impl FoldState {
                 );
             }
             AgentEvent::AssistantText { text } => {
-                self.summary = Some(text.chars().take(240).collect());
+                // Check the inner control message before any display truncation of the vendor JSONL.
+                if text.len() > 2048 && text.trim_start().starts_with('{') {
+                    #[derive(serde::Deserialize)]
+                    struct Header {
+                        kind: crate::core::protocol::entities::BriefKind,
+                    }
+                    if let Ok(h) = serde_json::from_str::<Header>(text) {
+                        self.error = Some(format!("oversized {:?} control envelope", h.kind));
+                    }
+                }
+                // Preserve complete control JSON until agentd has validated it.
+                self.summary = Some(
+                    if text.trim_start().starts_with('{') && text.len() <= 65536 {
+                        text.clone()
+                    } else {
+                        text.chars().take(240).collect()
+                    },
+                );
                 self.push(
                     offset,
                     "assistant_text",
@@ -200,19 +221,26 @@ impl FoldState {
             AgentEvent::UsageReported {
                 provider_calls,
                 tokens,
+                input_tokens,
+                cached_input_tokens,
+                output_tokens,
+                reasoning_tokens,
             } => {
                 self.usage.accumulate(&Usage {
                     provider_calls: *provider_calls,
                     tool_calls: None,
                     tokens: *tokens,
+                    input_tokens: *input_tokens,
+                    cached_input_tokens: *cached_input_tokens,
+                    output_tokens: *output_tokens,
+                    reasoning_tokens: *reasoning_tokens,
                 });
             }
             AgentEvent::ToolStarted { call_id, tool_name } => {
                 self.open_tools.insert(call_id.as_str().to_owned());
                 self.usage.accumulate(&Usage {
-                    provider_calls: None,
                     tool_calls: Some(1),
-                    tokens: None,
+                    ..Usage::default()
                 });
                 self.push(
                     offset,
@@ -329,7 +357,7 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
         let mut slots = self.lock_slots();
         let stdout_path = self
             .state_root
-            .join(format!("{}.turn.stdout", Self::slug(&spec.agent_id)));
+            .join(format!("{}.turn.stdout", slug(&spec.agent_id)));
         let entry = slots
             .entry(spec.agent_id.as_str().to_owned())
             .or_insert_with(|| ProcessSlot {
@@ -369,13 +397,32 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
         {
             return Err(Error::new(ErrorCode::Busy, "container turn still active"));
         }
-        let tool_mount = self.prepare_tool_mount(&slot.spec)?;
-        let launch = self.driver.build_launch(
+        let tool_mount = tool_mount(&self.state_root, self.driver.name(), &slot.spec)?;
+        let mut launch = self.driver.build_launch(
             &slot.spec,
             input,
             input.session_ref.as_deref(),
             tool_mount.as_ref(),
         )?;
+        if self.driver.name() == "codex" {
+            let codex_home = self.state_root.join("codex-home");
+            materialize_sanitized_codex_home(resolve_host_codex_home().as_deref(), &codex_home)?;
+            launch
+                .env
+                .insert("CODEX_HOME".into(), codex_home.display().to_string());
+        }
+        if !launch.env.contains_key("AGENTGENOME_BIN")
+            && std::env::var_os("AGENTGENOME_BIN").is_none()
+            && let Ok(exe) = std::env::current_exe()
+            && matches!(
+                exe.file_name().and_then(|n| n.to_str()),
+                Some("agentgenome" | "agentgenome.exe")
+            )
+        {
+            launch
+                .env
+                .insert("AGENTGENOME_BIN".into(), exe.display().to_string());
+        }
         let mut opts = OpenOptions::new();
         opts.create(true).write(true).truncate(true);
         #[cfg(unix)]
@@ -457,7 +504,7 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
         slot.stopped_by_user = true;
         let mcp_file = self
             .state_root
-            .join(format!("{}.mcp.json", Self::slug(&handle.agent_id)));
+            .join(format!("{}.mcp.json", slug(&handle.agent_id)));
         let _ = fs::remove_file(&mcp_file);
         let Some(mut child) = slot.child.take() else {
             let _ = fs::remove_file(&slot.turn_stdout);
@@ -548,5 +595,388 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
             next_offset: end as u64,
             has_more: end < total,
         })
+    }
+}
+
+pub(crate) fn resolve_host_codex_home() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("CODEX_HOME") {
+        let p = PathBuf::from(explicit.trim());
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex"))
+}
+
+/// Builds an isolated `CODEX_HOME` directory that preserves host authentication & custom
+/// `model_provider` endpoints while stripping host `AGENTS.md`, `skills/`, `plugins/`, `rules/`,
+/// `[mcp_servers*]`, `[plugins*]`, `[hooks*]`, `[marketplaces*]`, and default `model_reasoning_effort`.
+pub fn materialize_sanitized_codex_home(src_home: Option<&Path>, dst_home: &Path) -> Result<()> {
+    fs::create_dir_all(dst_home)?;
+    for banned in ["AGENTS.md", "skills", "plugins", "rules"] {
+        let p = dst_home.join(banned);
+        let _ = if p.is_dir() {
+            fs::remove_dir_all(&p)
+        } else {
+            fs::remove_file(&p)
+        };
+    }
+    if let Some(src) = src_home.filter(|p| p.is_dir()) {
+        for fname in [
+            "auth.json",
+            "models_cache.json",
+            "version.json",
+            "installation_id",
+        ] {
+            let sp = src.join(fname);
+            let dp = dst_home.join(fname);
+            if sp.is_file() && fs::symlink_metadata(&dp).is_err() {
+                #[cfg(unix)]
+                {
+                    if std::os::unix::fs::symlink(&sp, &dp).is_err() {
+                        let _ = fs::copy(&sp, &dp);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = fs::copy(&sp, &dp);
+                }
+            }
+        }
+        let sanitized = fs::read_to_string(src.join("config.toml"))
+            .map(|raw| sanitize_codex_config_toml(&raw))
+            .unwrap_or_default();
+        write_private_config_atomic(
+            &dst_home.join("config.toml"),
+            dst_home,
+            sanitized.as_bytes(),
+        )?;
+    } else {
+        write_private_config_atomic(&dst_home.join("config.toml"), dst_home, b"")?;
+    }
+    Ok(())
+}
+
+fn strip_unquoted_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return line[..idx].trim(),
+                _ => {}
+            }
+        }
+    }
+    line.trim()
+}
+
+pub fn sanitize_codex_config_toml(raw: &str) -> String {
+    const ALLOWED_TOP_KEYS: &[&str] = &[
+        "model_provider",
+        "oss_provider",
+        "chatgpt_base_url",
+        "openai_base_url",
+        "forced_login_method",
+        "cli_auth_credentials_store",
+        "ca_certificate",
+    ];
+    let mut out = String::new();
+    let mut in_table = false;
+    let mut keep_table = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let code = strip_unquoted_toml_comment(trimmed);
+        if code.is_empty() {
+            if in_table && keep_table {
+                out.push_str(line);
+                out.push('\n');
+            }
+            continue;
+        }
+        if code.starts_with("[[") && code.ends_with("]]") {
+            in_table = true;
+            keep_table = false;
+            continue;
+        }
+        if code.starts_with('[') && code.ends_with(']') {
+            in_table = true;
+            let header = code[1..code.len() - 1].trim();
+            keep_table = header == "model_providers"
+                || header.starts_with("model_providers.")
+                || header == "shell_environment_policy"
+                || header.starts_with("shell_environment_policy.");
+            if keep_table {
+                if !out.is_empty() && !out.ends_with("\n\n") {
+                    out.push('\n');
+                }
+                out.push_str(code);
+                out.push('\n');
+            }
+            continue;
+        }
+        if !in_table {
+            if let Some((k, _)) = code.split_once('=') {
+                let key = k.trim().trim_matches('"').trim_matches('\'');
+                if ALLOWED_TOP_KEYS.contains(&key)
+                    && !code.contains("\"\"\"")
+                    && !code.contains("'''")
+                {
+                    out.push_str(code);
+                    out.push('\n');
+                }
+            }
+        } else if keep_table {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn write_private_config_atomic(path: &Path, parent_dir: &Path, bytes: &[u8]) -> Result<()> {
+    if fs::read(path).ok().as_deref() == Some(bytes) {
+        return Ok(());
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(parent_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tmp
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    tmp.persist(path).map_err(|e| Error::from(e.error))?;
+    Ok(())
+}
+
+use crate::core::protocol::{cri::*, model::new_id, primitives::MailEnvelope};
+pub struct Services;
+impl RuntimeServices for Services {
+    fn render(
+        &self,
+        spec: &ContainerStartSpec,
+        backend: &str,
+        messages: &[MailEnvelope],
+        changes: &[String],
+    ) -> String {
+        render_turn_prompt(spec, backend, messages, changes)
+    }
+    fn one_shot(
+        &self,
+        runtime: Option<&dyn AgentdRuntime>,
+        task: ScriptTask<'_>,
+    ) -> Result<Option<String>> {
+        let shared = task.workspace;
+        let pod_dir = shared
+            .parent()
+            .ok_or_else(|| Error::invalid("missing namespace"))?;
+        let vpath = task.path;
+        let mut temp = None;
+        let path = if let Some(bytes) = task.source {
+            let mut file = tempfile::NamedTempFile::new_in(pod_dir)?;
+            file.write_all(&bytes)?;
+            let path = file.path().to_owned();
+            temp = Some(file);
+            path
+        } else {
+            let root = shared.join(".genome");
+            let path = root.join(vpath);
+            if !path.is_file() || !path.canonicalize()?.starts_with(&root) {
+                return Ok(Some(format!("declared verifier {vpath} not found")));
+            }
+            path
+        };
+        let result = if let Some(rt) = runtime {
+            crate::adapter::agentd::one_shot(rt, task.id, task.parent, &path, shared, task.timeout)
+        } else {
+            run_verifier_with_timeout(&path, shared, pod_dir, vpath, task.timeout)
+        };
+        drop(temp);
+        result.map(|opt| opt.map(|s| clip_verifier_feedback(&s, 4000)))
+    }
+}
+fn render_turn_prompt(
+    spec: &ContainerStartSpec,
+    backend_ref: &str,
+    messages: &[MailEnvelope],
+    worktree_changes: &[String],
+) -> String {
+    let b = &spec.bootstrap;
+    let mut buf = format!(
+        "# Pod Goal\n{}\n\n# Sandbox & IO Contract\nbranch={} peers={:?}\nwrite_paths={:?}\nio.inputs={:?}\nio.outputs={:?}\nis_merger={} stage_required_outputs_across_pods={:?}\ngranted_primitives={:?}\n",
+        b.worker_goal,
+        b.mount_branch,
+        b.pod_peers,
+        b.write_paths,
+        b.io_inputs,
+        b.io_outputs,
+        b.is_merger,
+        b.node_required_outputs,
+        spec.granted_tools,
+    );
+    if !worktree_changes.is_empty() {
+        buf.push_str("\n# Current Worktree Changes\n");
+        for item in worktree_changes {
+            buf.push_str("- ");
+            buf.push_str(item);
+            buf.push('\n');
+        }
+    }
+    if backend_ref == "pi"
+        && !spec.granted_tools.is_empty()
+        && spec.tool_endpoint.is_some()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        buf.push_str(&format!(
+            "\n# Pod Primitives CLI Bridge\nInvoke granted Pod primitives via: `{}` agent-tool <tool_name> '<json_args>'\n",
+            exe.display()
+        ));
+    }
+    buf.push_str(&format!(
+        "\n# Agent Instructions\n{}\n\n# Incoming Mail\n",
+        spec.instructions
+    ));
+    for msg in messages {
+        buf.push_str(&format!(
+            "- [seq={}] from @{}: {}\n",
+            msg.seq, msg.from, msg.summary
+        ));
+    }
+    buf
+}
+
+fn clip_verifier_feedback(raw: &str, max_chars: usize) -> String {
+    let total = raw.chars().count();
+    if total <= max_chars || max_chars < 64 {
+        return raw.to_owned();
+    }
+    let head_len = max_chars * 2 / 3;
+    let tail_len = max_chars.saturating_sub(head_len + 32);
+    let head: String = raw.chars().take(head_len).collect();
+    let tail: String = raw.chars().skip(total.saturating_sub(tail_len)).collect();
+    format!(
+        "{head}\n...[truncated {} chars]...\n{tail}",
+        total.saturating_sub(head_len + tail_len)
+    )
+}
+
+fn run_verifier_with_timeout(
+    script: &Path,
+    shared: &Path,
+    pod_dir: &Path,
+    vpath: &str,
+    timeout_secs: u64,
+) -> Result<Option<String>> {
+    use std::fs::{self, File};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let nonce = new_id("vfy");
+    let out_path = pod_dir.join(format!(".{nonce}.stdout"));
+    let err_path = pod_dir.join(format!(".{nonce}.stderr"));
+    let out_file = File::create(&out_path)?;
+    let err_file = match File::create(&err_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = fs::remove_file(&out_path);
+            return Err(Error::from(e));
+        }
+    };
+
+    let mut cmd = Command::new("python3");
+    cmd.arg(script)
+        .arg(shared)
+        .current_dir(shared)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+    if std::env::var_os("AGENTGENOME_BIN").is_none()
+        && let Ok(exe) = std::env::current_exe()
+        && matches!(
+            exe.file_name().and_then(|n| n.to_str()),
+            Some("agentgenome" | "agentgenome.exe")
+        )
+    {
+        cmd.env("AGENTGENOME_BIN", exe);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = fs::remove_file(&out_path);
+            let _ = fs::remove_file(&err_path);
+            return Ok(Some(format!("failed to spawn verifier `{vpath}`: {e}")));
+        }
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    #[cfg(unix)]
+                    // SAFETY: the unreaped child owns the process group created above.
+                    unsafe {
+                        let pgid = -(child.id() as i32);
+                        let _ = libc::kill(pgid, libc::SIGTERM);
+                        let _ = libc::kill(pgid, libc::SIGKILL);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&out_path);
+                let _ = fs::remove_file(&err_path);
+                return Err(Error::from(e));
+            }
+        }
+    };
+
+    let stdout_raw = fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr_raw = fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+
+    let Some(exit_status) = status else {
+        return Ok(Some(format!(
+            "verifier `{vpath}` timed out after {}s",
+            timeout_secs.max(1)
+        )));
+    };
+    if exit_status.success() {
+        Ok(None)
+    } else {
+        let err = stderr_raw.trim().to_owned();
+        let fallback = stdout_raw.trim().to_owned();
+        Ok(Some(if err.is_empty() { fallback } else { err }))
     }
 }

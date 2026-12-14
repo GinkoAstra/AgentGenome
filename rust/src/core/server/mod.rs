@@ -3,7 +3,7 @@
 
 use crate::core::api::CoreApi;
 use crate::core::controller::PodController;
-use crate::core::protocol::entities::DesiredRunState;
+use crate::core::protocol::entities::{DesiredRunState, Run, WorkloadKind, default_scheduler};
 use crate::core::protocol::graph::GraphDefinition;
 use crate::core::protocol::model::{Actor, ArtifactRef};
 use crate::core::protocol::ports::TraceObserver;
@@ -129,13 +129,13 @@ pub async fn start_server_with_listener(
         scheduler.run_watch_loop(sched_stop).await;
     });
 
+    let service_guard = axum::Extension(controller.clone());
     let ctrl_stop = Arc::clone(&stop);
-    let ctrl_api = Arc::clone(&state.api);
     tokio::spawn(async move {
-        run_controller_loop(ctrl_api, controller, ctrl_stop).await;
+        controller.run_watch_loop(ctrl_stop).await;
     });
 
-    let app = build_router(state, extra_routes);
+    let app = build_router(state, extra_routes).layer(service_guard);
     let srv_stop = Arc::clone(&stop);
     tokio::spawn(async move {
         let _ = axum::serve(listener, app)
@@ -148,50 +148,6 @@ pub async fn start_server_with_listener(
     Ok(RunningServer { endpoint, stop })
 }
 
-async fn run_controller_loop(api: Arc<CoreApi>, controller: Arc<PodController>, stop: Arc<Notify>) {
-    let mut rx = api.subscribe();
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            _ = stop.notified() => break,
-            msg = rx.recv() => {
-                match msg {
-                    Ok(ev) => {
-                        let c = Arc::clone(&controller);
-                        let rid = ev.run_id;
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = c.reconcile_run(&rid);
-                        }).await;
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        reconcile_active_runs(&api, &controller).await;
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-            _ = tick.tick() => {
-                reconcile_active_runs(&api, &controller).await;
-            }
-        }
-    }
-}
-
-async fn reconcile_active_runs(api: &Arc<CoreApi>, controller: &Arc<PodController>) {
-    let a = Arc::clone(api);
-    let c = Arc::clone(controller);
-    let _ = tokio::task::spawn_blocking(move || {
-        if let Ok(runs) = a.list_runs(100) {
-            for r in runs {
-                if !r.status.phase.is_terminal() {
-                    let _ = c.reconcile_run(&r.meta.id);
-                }
-            }
-        }
-    })
-    .await;
-}
-
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 pub fn build_router(state: ServerState, extra_routes: Option<Router>) -> Router {
@@ -200,8 +156,16 @@ pub fn build_router(state: ServerState, extra_routes: Option<Router>) -> Router 
         .route("/v1/artifacts", post(upload_artifact))
         .route("/v1/artifacts/{sha256}", get(download_artifact))
         .route("/v1/runs", post(create_run).get(list_runs))
+        .route("/v1/daemons", post(create_daemon).get(list_daemons))
+        .route("/v1/controllers/{id}/workers", get(controller_list))
+        .route("/v1/controllers/{id}/heartbeat", post(controller_heartbeat))
         .route("/v1/runs/{run_id}", get(get_run))
         .route("/v1/runs/{run_id}/desired", post(set_run_desired))
+        .route("/v1/runs/{run_id}/brief", get(run_brief))
+        .route(
+            "/v1/runs/{run_id}/channel",
+            post(channel).layer(DefaultBodyLimit::max(16384)),
+        )
         .route("/v1/runs/{run_id}/trace", get(get_run_trace))
         .route("/v1/nodes/{node_id}/approve", post(approve_gate))
         .route("/v1/events", get(list_events))
@@ -215,7 +179,8 @@ pub fn build_router(state: ServerState, extra_routes: Option<Router>) -> Router 
     }
 }
 
-fn auth_actor(headers: &HeaderMap, expected_pub: &str) -> Result<Actor> {
+async fn auth_actor(headers: &HeaderMap, st: &ServerState) -> Result<Actor> {
+    let expected_pub = st.publisher_token.as_str();
     let raw = headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -228,9 +193,38 @@ fn auth_actor(headers: &HeaderMap, expected_pub: &str) -> Result<Actor> {
     if token == expected_pub {
         return Ok(Actor::publisher("publisher"));
     }
+    if let Some(rest) = token.strip_prefix("scoped|") {
+        let parts: Vec<_> = rest.split('|').collect();
+        if let [run, worker, agent, _] = parts.as_slice() {
+            let expected = crate::core::api::invocation_token(run, worker, agent);
+            if expected.len() == token.len()
+                && expected
+                    .bytes()
+                    .zip(token.bytes())
+                    .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+                    == 0
+            {
+                return Ok(Actor::agent(*run, *worker, *agent));
+            }
+        }
+        return Err(Error::unauthorized("invalid scoped credential"));
+    }
     if let Some(rest) = token.strip_prefix("agent|") {
         let parts: Vec<&str> = rest.splitn(3, '|').collect();
         if parts.len() == 3 && parts.iter().all(|p| !p.is_empty()) {
+            let api = st.api.clone();
+            let id = parts[2].to_owned();
+            let agent = tokio::task::spawn_blocking(move || api.get_agent(&id))
+                .await
+                .map_err(|e| Error::internal(e.to_string()))?;
+            if agent.is_ok_and(|a| {
+                a.spec
+                    .granted_tools
+                    .iter()
+                    .any(|g| g.starts_with("invoke_sop:"))
+            }) {
+                return Err(Error::unauthorized("signed agent credential required"));
+            }
             return Ok(Actor::agent(parts[0], parts[1], parts[2]));
         }
     }
@@ -257,7 +251,7 @@ async fn upload_artifact(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let actor = match auth_actor(&headers, &st.publisher_token) {
+    let actor = match auth_actor(&headers, &st).await {
         Ok(a) => a,
         Err(e) => return into_resp::<ArtifactRef>(Err(e)),
     };
@@ -311,7 +305,7 @@ async fn download_artifact(
     AxumPath(raw_sha): AxumPath<String>,
     Query(q): Query<DownloadArtifactQuery>,
 ) -> Response {
-    let actor = match auth_actor(&headers, &st.publisher_token) {
+    let actor = match auth_actor(&headers, &st).await {
         Ok(a) => a,
         Err(e) => return into_resp::<String>(Err(e)),
     };
@@ -340,14 +334,42 @@ async fn download_artifact(
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct WorkloadRequest {
+    #[serde(flatten)]
+    pub request: CreateRunRequest,
+    #[serde(default)]
+    pub policy: crate::core::protocol::entities::WorkloadPolicy,
+    #[serde(default = "default_scheduler")]
+    pub scheduler_name: String,
+}
+
+async fn create_daemon(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<WorkloadRequest>,
+) -> Response {
+    submit_workload(st, headers, req, WorkloadKind::Daemon).await
+}
+
 async fn create_run(
     State(st): State<ServerState>,
     headers: HeaderMap,
-    Json(req): Json<CreateRunRequest>,
+    Json(req): Json<WorkloadRequest>,
 ) -> Response {
-    let actor = match auth_actor(&headers, &st.publisher_token) {
+    submit_workload(st, headers, req, WorkloadKind::Run).await
+}
+
+async fn submit_workload(
+    st: ServerState,
+    headers: HeaderMap,
+    body: WorkloadRequest,
+    kind: WorkloadKind,
+) -> Response {
+    let req = body.request;
+    let actor = match auth_actor(&headers, &st).await {
         Ok(a) => a,
-        Err(e) => return into_resp::<crate::core::protocol::entities::Run>(Err(e)),
+        Err(e) => return into_resp::<Run>(Err(e)),
     };
     let desired = if req.draft {
         DesiredRunState::Draft
@@ -355,8 +377,19 @@ async fn create_run(
         DesiredRunState::Running
     };
     let res = tokio::task::spawn_blocking(move || {
-        st.api
-            .create_run_with_desired(&actor, req.graph, req.inputs, desired, &req.request_id)
+        st.api.submit(
+            &actor,
+            req.graph,
+            req.inputs,
+            desired,
+            &req.request_id,
+            kind,
+            body.scheduler_name,
+            crate::core::api::Submission {
+                policy: body.policy,
+                ..Default::default()
+            },
+        )
     })
     .await
     .map_err(|e| Error::internal(e.to_string()))
@@ -364,8 +397,71 @@ async fn create_run(
     into_resp(res)
 }
 
+async fn publisher_request<T: Serialize + Send + 'static>(
+    st: ServerState,
+    headers: HeaderMap,
+    call: impl FnOnce(&CoreApi) -> Result<T> + Send + 'static,
+) -> Response {
+    if let Err(e) = auth_actor(&headers, &st)
+        .await
+        .and_then(|a| a.require_spec_writer())
+    {
+        return into_resp::<T>(Err(e));
+    }
+    into_resp(
+        tokio::task::spawn_blocking(move || call(&st.api))
+            .await
+            .map_err(|e| Error::internal(e.to_string()))
+            .and_then(|r| r),
+    )
+}
+
+async fn list_daemons(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    publisher_request(st, headers, |api| {
+        Ok(api
+            .list_runs(i64::MAX as usize)?
+            .into_iter()
+            .filter(|r| r.spec.workload_kind == WorkloadKind::Daemon)
+            .collect::<Vec<_>>())
+    })
+    .await
+}
+
+async fn controller_list(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    publisher_request(st, headers, move |api| {
+        let (version, workers) = api.list_assigned_workers(&id)?;
+        Ok(serde_json::json!({"version":version,"workers":workers}))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Heartbeat {
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    #[serde(default)]
+    active_sessions: Vec<String>,
+}
+
+async fn controller_heartbeat(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Heartbeat>,
+) -> Response {
+    publisher_request(st, headers, move |api| {
+        api.record_controller_heartbeat(&id, body.labels, body.active_sessions)
+    })
+    .await
+}
+
 async fn list_runs(State(st): State<ServerState>, headers: HeaderMap) -> Response {
-    if let Err(e) = auth_actor(&headers, &st.publisher_token) {
+    if let Err(e) = auth_actor(&headers, &st).await {
         return into_resp::<Vec<crate::core::protocol::entities::Run>>(Err(e));
     }
     let res = tokio::task::spawn_blocking(move || st.api.list_runs(100))
@@ -380,7 +476,7 @@ async fn get_run(
     headers: HeaderMap,
     AxumPath(run_id): AxumPath<String>,
 ) -> Response {
-    if let Err(e) = auth_actor(&headers, &st.publisher_token) {
+    if let Err(e) = auth_actor(&headers, &st).await {
         return into_resp::<crate::core::protocol::entities::Run>(Err(e));
     }
     let res = tokio::task::spawn_blocking(move || st.api.get_run(&run_id))
@@ -396,7 +492,7 @@ async fn set_run_desired(
     AxumPath(run_id): AxumPath<String>,
     Json(req): Json<RunDesiredRequest>,
 ) -> Response {
-    let actor = match auth_actor(&headers, &st.publisher_token) {
+    let actor = match auth_actor(&headers, &st).await {
         Ok(a) => a,
         Err(e) => return into_resp::<crate::core::protocol::entities::Run>(Err(e)),
     };
@@ -421,7 +517,7 @@ async fn approve_gate(
     AxumPath(node_id): AxumPath<String>,
     Json(req): Json<ApproveGateRequest>,
 ) -> Response {
-    let actor = match auth_actor(&headers, &st.publisher_token) {
+    let actor = match auth_actor(&headers, &st).await {
         Ok(a) => a,
         Err(e) => return into_resp::<crate::core::protocol::entities::Node>(Err(e)),
     };
@@ -440,7 +536,7 @@ async fn list_events(
     headers: HeaderMap,
     Query(q): Query<EventsQuery>,
 ) -> Response {
-    if let Err(e) = auth_actor(&headers, &st.publisher_token) {
+    if let Err(e) = auth_actor(&headers, &st).await {
         return into_resp::<Vec<crate::core::protocol::primitives::DomainEvent>>(Err(e));
     }
     let res = tokio::task::spawn_blocking(move || {
@@ -461,7 +557,7 @@ async fn query_memory(
     headers: HeaderMap,
     Query(q): Query<MemoryQuery>,
 ) -> Response {
-    if let Err(e) = auth_actor(&headers, &st.publisher_token) {
+    if let Err(e) = auth_actor(&headers, &st).await {
         return into_resp::<Vec<crate::core::protocol::primitives::MemoryEntry>>(Err(e));
     }
     let res = tokio::task::spawn_blocking(move || st.api.query_memory(&q))
@@ -476,14 +572,27 @@ async fn agent_tool(
     headers: HeaderMap,
     Json(call): Json<AgentToolCall>,
 ) -> Response {
-    let actor = match auth_actor(&headers, &st.publisher_token) {
+    let actor = match auth_actor(&headers, &st).await {
         Ok(a) => a,
         Err(e) => return into_resp::<crate::core::tools::AgentToolOutput>(Err(e)),
     };
-    let res = tokio::task::spawn_blocking(move || st.tools.execute(&actor, call))
-        .await
-        .map_err(|e| Error::internal(e.to_string()))
-        .and_then(|r| r);
+    let turn = headers
+        .get("x-agent-input-seq")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let signed = headers
+        .get(AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|s| s.starts_with("Bearer scoped|"));
+    let res = tokio::task::spawn_blocking(move || {
+        if !signed && call.tool_name() == "invoke_sop" {
+            return Err(Error::unauthorized("signed agent credential required"));
+        }
+        st.tools.execute_turn(&actor, call, turn)
+    })
+    .await
+    .map_err(|e| Error::internal(e.to_string()))
+    .and_then(|r| r);
     into_resp(res)
 }
 
@@ -492,7 +601,7 @@ async fn get_run_trace(
     headers: HeaderMap,
     AxumPath(run_id): AxumPath<String>,
 ) -> Response {
-    if let Err(e) = auth_actor(&headers, &st.publisher_token) {
+    if let Err(e) = auth_actor(&headers, &st).await {
         return into_resp::<String>(Err(e));
     }
     let Some(trace) = st.trace else {
@@ -506,4 +615,84 @@ async fn get_run_trace(
         Ok(raw) => (StatusCode::OK, [("content-type", "application/json")], raw).into_response(),
         Err(e) => into_resp::<String>(Err(e)),
     }
+}
+
+use crate::core::api::teacher::{Delivery, Message, Service};
+
+async fn run_brief(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    publisher_request(st, headers, move |api| api.teacher_brief(&id)).await
+}
+
+async fn forward_teacher(service: &Service) -> Result<serde_json::Value> {
+    let unknown = |_| {
+        Error::new(
+            crate::ErrorCode::ToolEffectUnknown,
+            "service failed or timed out",
+        )
+    };
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(unknown)?;
+    let mut reply = client
+        .post(service.url.clone())
+        .header("x-agentgenome-teacher", &service.capability)
+        .json(&service.envelope)
+        .send()
+        .await
+        .map_err(unknown)?;
+    if !reply.status().is_success() {
+        return Err(Error::invalid("service rejected message"));
+    }
+    let mut bytes = vec![];
+    while let Some(chunk) = reply.chunk().await.map_err(unknown)? {
+        if bytes.len() + chunk.len() > 2048 {
+            return Err(Error::invalid("service response exceeds 2048 bytes"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let brief: crate::core::protocol::entities::ControlBrief =
+        serde_json::from_slice(&bytes).map_err(|_| Error::invalid("invalid service brief"))?;
+    brief.validate()?;
+    serde_json::from_slice(&bytes).map_err(|e| Error::invalid(e.to_string()))
+}
+async fn channel(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    guard: Option<axum::Extension<Arc<PodController>>>,
+    Json(msg): Json<Message>,
+) -> Response {
+    let result: Result<serde_json::Value> = async {
+        let actor = auth_actor(&headers, &st).await?;
+        let api = st.api.clone();
+        let delivery = tokio::task::spawn_blocking(move || {
+            api.teacher_message(&actor, &id, msg, |agent, url| {
+                guard
+                    .as_ref()
+                    .ok_or_else(|| Error::invalid("no controller"))?
+                    .0
+                    .owns_service(agent, url)
+            })
+        })
+        .await
+        .map_err(|e| Error::internal(e.to_string()))??;
+        match delivery {
+            Delivery::Local(v) => Ok(v),
+            Delivery::Service(s) => {
+                let result = forward_teacher(&s).await?;
+                tokio::task::spawn_blocking(move || st.api.teacher_reply(&s, result))
+                    .await
+                    .map_err(|e| Error::internal(e.to_string()))?
+            }
+        }
+    }
+    .await;
+    into_resp(result)
 }

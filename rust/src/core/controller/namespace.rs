@@ -3,7 +3,9 @@
 
 use crate::core::protocol::entities::MergeConflict;
 use crate::core::protocol::model::new_id;
-use crate::core::protocol::ports::{MergeOutcome, NamespaceManager, WorkspaceMaterializer};
+use crate::core::protocol::ports::{
+    MergeOutcome, NamespaceManager, VolumeBinding, WorkspaceMaterializer,
+};
 use crate::core::protocol::primitives::DiffView;
 use crate::core::protocol::{Error, ErrorCode, Result};
 use std::collections::BTreeMap;
@@ -80,7 +82,7 @@ impl GitNamespaceManager {
         Ok(Self { pods_root })
     }
 
-    fn safe_slug(raw: &str) -> String {
+    pub(crate) fn safe_slug(raw: &str) -> String {
         raw.chars()
             .map(|c| {
                 if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -102,6 +104,44 @@ impl GitNamespaceManager {
         } else {
             pod_dir.join("worktrees").join(Self::safe_slug(branch))
         }
+    }
+
+    /// Materializes joined child Pod outputs into `<worktree>/inputs/joined/<safe_key>` and commits
+    /// ONLY `inputs/joined` onto `branch` so the resumed parent Agent can read them on disk without
+    /// tripping `check_write_sandbox` or losing `expected_main_rev` parity.
+    pub(crate) fn materialize_joined_inputs(
+        pod_dir: &Path,
+        branch: &str,
+        joined: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<String> {
+        let wt = Self::worktree_dir(pod_dir, branch);
+        if !wt.exists() {
+            return git_ok(&Self::main_dir(pod_dir), &["rev-parse", "HEAD"]);
+        }
+        let joined_dir = wt.join("inputs").join("joined");
+        fs::create_dir_all(&joined_dir)?;
+        for (key, bytes) in joined {
+            fs::write(joined_dir.join(Self::safe_slug(key)), bytes)?;
+        }
+        git_ok(&wt, &["add", "-f", "--", "inputs/joined"])?;
+        let (_, cached, _) = run_git(
+            &wt,
+            &["diff", "--cached", "--name-only", "--", "inputs/joined"],
+        )?;
+        if !cached.is_empty() {
+            git_ok(
+                &wt,
+                &[
+                    "commit",
+                    "--only",
+                    "-m",
+                    "pod: materialize joined sub-worker outputs",
+                    "--",
+                    "inputs/joined",
+                ],
+            )?;
+        }
+        git_ok(&wt, &["rev-parse", "HEAD"])
     }
 }
 
@@ -178,6 +218,76 @@ fn commit_if_dirty(wt: &Path, msg: &str) -> Result<String> {
 }
 
 impl NamespaceManager for GitNamespaceManager {
+    fn mount_volumes(&self, pod: &Path, names: &[String]) -> Result<String> {
+        let work = Self::main_dir(pod);
+        let bindings = self.bindings(names)?;
+        let record = pod.join("mounts.json");
+        if record.is_file() {
+            if fs::read(&record)?
+                != serde_json::to_vec(&bindings).map_err(|e| Error::invalid(e.to_string()))?
+            {
+                return Err(Error::invalid("volume mapping changed"));
+            }
+            return git_ok(&work, &["rev-parse", "HEAD"]);
+        }
+        for (name, b) in &bindings {
+            let dest = safe_target(&work, &format!("volumes/{name}"))?;
+            stage_tree(&b.host_dir, &dest, b.mode == "ro")?;
+        }
+        let head = commit_if_dirty(&work, "pod: stage volumes")?;
+        fs::write(
+            record,
+            serde_json::to_vec(&bindings).map_err(|e| Error::invalid(e.to_string()))?,
+        )?;
+        Ok(head)
+    }
+    fn publish_volumes(
+        &self,
+        pod: &Path,
+        branch: &str,
+        names: &[String],
+        paths: &[String],
+        allow: &[String],
+    ) -> Result<()> {
+        let bindings = self.bindings(names)?;
+        if !names.is_empty()
+            && fs::read(pod.join("mounts.json"))?
+                != serde_json::to_vec(&bindings).map_err(|e| Error::invalid(e.to_string()))?
+        {
+            return Err(Error::invalid("volume mapping changed"));
+        }
+        let work = Self::worktree_dir(pod, branch);
+        let mut writes = vec![];
+        for path in paths.iter().filter(|p| p.starts_with("volumes/")) {
+            let (key, rel) = path[8..]
+                .split_once('/')
+                .ok_or_else(|| Error::invalid("invalid volume path"))?;
+            let b = bindings
+                .get(key)
+                .ok_or_else(|| Error::invalid("unbound volume"))?;
+            if b.mode != "rw" || !super::matches_write_allowlist(path, allow) {
+                return Err(Error::unauthorized("volume write denied"));
+            }
+            let src = safe_target(&work, path)?;
+            if !src.is_file() {
+                return Err(Error::unauthorized(
+                    "only regular volume outputs can be published",
+                ));
+            }
+            writes.push((src, safe_target(&b.host_dir, rel)?));
+        }
+        for (src, dest) in writes {
+            let parent = dest
+                .parent()
+                .ok_or_else(|| Error::invalid("missing volume root"))?;
+            fs::create_dir_all(parent)?;
+            let tmp = tempfile::NamedTempFile::new_in(parent)?;
+            fs::copy(src, tmp.path())?;
+            tmp.persist(dest).map_err(|e| Error::from(e.error))?;
+        }
+        Ok(())
+    }
+
     fn init_pod(
         &self,
         worker_id: &str,
@@ -198,10 +308,14 @@ impl NamespaceManager for GitNamespaceManager {
         )?;
         for (key, bytes) in inputs {
             let safe_key = Self::safe_slug(key);
-            fs::write(main_wt.join("inputs").join(safe_key), bytes)?;
+            let path = main_wt.join("inputs").join(safe_key);
+            fs::write(&path, bytes)?;
+            let mut mode = fs::metadata(&path)?.permissions();
+            mode.set_readonly(true);
+            fs::set_permissions(&path, mode)?;
         }
         for (rel_path, bytes) in mounts {
-            let dst = main_wt.join(rel_path);
+            let dst = safe_target(&main_wt, rel_path)?;
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -300,12 +414,78 @@ impl NamespaceManager for GitNamespaceManager {
         message: &str,
     ) -> Result<MergeOutcome> {
         let dst_wt = Self::worktree_dir(pod_dir, target_branch);
-        let pre_sync_dst = git_ok(&dst_wt, &["rev-parse", "HEAD"])?;
+        let mut pre_sync_dst = git_ok(&dst_wt, &["rev-parse", "HEAD"])?;
+        // Journal the operation before any commit. A commit trailer distinguishes a replay
+        // from an unrelated HEAD move after a controller crash.
+        let marker = message
+            .lines()
+            .last()
+            .filter(|l| l.starts_with("AgentGenome-Request: "));
+        if let Some(id) = marker {
+            let journal = pod_dir.join("merge.json");
+            let previous = if journal.exists() {
+                Some(
+                    serde_json::from_slice::<(String, String)>(&fs::read(&journal)?)
+                        .map_err(|e| Error::invalid(e.to_string()))?,
+                )
+            } else {
+                None
+            };
+            if let Some((pending, original)) = previous
+                && pending == id
+            {
+                if original != pre_sync_dst {
+                    let message = git_ok(&dst_wt, &["log", "-1", "--format=%B"])?;
+                    let trailer = message.lines().last().unwrap_or_default();
+                    if trailer == id {
+                        return Ok(MergeOutcome::Merged {
+                            prev_head_rev: original,
+                            new_head_rev: pre_sync_dst,
+                        });
+                    }
+                    if trailer != format!("Sync-{id}")
+                        || git_ok(&dst_wt, &["rev-parse", "HEAD^"])? != original
+                    {
+                        return Err(Error::new(
+                            ErrorCode::RevisionConflict,
+                            "unrelated HEAD during merge replay",
+                        ));
+                    }
+                    pre_sync_dst = original;
+                }
+            } else {
+                let tmp = tempfile::NamedTempFile::new_in(pod_dir)?;
+                fs::write(
+                    tmp.path(),
+                    serde_json::to_vec(&(id, &pre_sync_dst))
+                        .map_err(|e| Error::invalid(e.to_string()))?,
+                )?;
+                tmp.as_file().sync_all()?;
+                tmp.persist(journal).map_err(|e| Error::from(e.error))?;
+            }
+        }
         let src_wt = Self::worktree_dir(pod_dir, source_branch);
         if src_wt.exists() && source_branch != target_branch {
             commit_if_dirty(&src_wt, &format!("pod: pre-merge {source_branch}"))?;
         }
-        let current_dst = commit_if_dirty(&dst_wt, &format!("pod: sync {target_branch}"))?;
+        let mut sync_message = format!("pod: sync {target_branch}");
+        if let Some(id) = marker {
+            sync_message.push_str(&format!("\n\nSync-{id}"));
+        }
+        if marker.is_some()
+            && !expected_target_rev.is_empty()
+            && expected_target_rev != pre_sync_dst
+        {
+            return Err(Error::new(ErrorCode::RevisionConflict, "target HEAD moved"));
+        }
+        let current_dst = commit_if_dirty(
+            &dst_wt,
+            if source_branch == target_branch && marker.is_some() {
+                message
+            } else {
+                &sync_message
+            },
+        )?;
         if !expected_target_rev.is_empty()
             && expected_target_rev != pre_sync_dst
             && expected_target_rev != current_dst
@@ -403,4 +583,85 @@ impl NamespaceManager for GitNamespaceManager {
         }
         Ok(())
     }
+}
+
+// Never expose a writable host symlink to a worker. Stage a snapshot, then publish
+// only individually authorized, regular output files at the turn boundary.
+impl GitNamespaceManager {
+    fn bindings(&self, names: &[String]) -> Result<BTreeMap<String, VolumeBinding>> {
+        if names.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let home = self
+            .pods_root
+            .parent()
+            .ok_or_else(|| Error::invalid("missing data root"))?;
+        let all: BTreeMap<String, VolumeBinding> =
+            serde_json::from_slice(&fs::read(home.join("volumes.json"))?)
+                .map_err(|e| Error::invalid(e.to_string()))?;
+        let mut selected = BTreeMap::new();
+        for name in names {
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            {
+                return Err(Error::invalid("invalid volume name"));
+            }
+            let b = all
+                .get(name)
+                .ok_or_else(|| Error::invalid("unbound volume"))?;
+            if !b.host_dir.is_dir()
+                || b.host_dir.canonicalize()? != b.host_dir
+                || !matches!(b.mode.as_str(), "ro" | "rw")
+            {
+                return Err(Error::invalid("invalid binding"));
+            }
+            selected.insert(name.clone(), b.clone());
+        }
+        Ok(selected)
+    }
+}
+fn stage_tree(src: &Path, dst: &Path, readonly: bool) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    if dst.canonicalize()?.starts_with(src) {
+        return Err(Error::invalid("recursive volume"));
+    }
+    for item in fs::read_dir(src)? {
+        let item = item?;
+        if item.file_name() == ".git" {
+            continue;
+        }
+        let path = dst.join(item.file_name());
+        let ty = item.file_type()?;
+        if ty.is_dir() {
+            stage_tree(&item.path(), &path, readonly)?;
+        } else if ty.is_file() {
+            if path.symlink_metadata().is_ok() {
+                return Err(Error::invalid("overlapping volume paths"));
+            }
+            fs::copy(item.path(), &path)?;
+            if readonly {
+                let mut mode = fs::metadata(&path)?.permissions();
+                mode.set_readonly(true);
+                fs::set_permissions(&path, mode)?;
+            }
+        } else {
+            return Err(Error::invalid("volume contains non-regular file"));
+        }
+    }
+    Ok(())
+}
+fn safe_target(root: &Path, path: &str) -> Result<PathBuf> {
+    let mut result = root.to_owned();
+    for part in path.split('/') {
+        if matches!(part, "" | "." | ".." | ".git") || part.contains(['\\', '\0']) {
+            return Err(Error::invalid("unsafe path"));
+        }
+        result.push(part);
+        if result.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+            return Err(Error::invalid("symlink in path"));
+        }
+    }
+    Ok(result)
 }

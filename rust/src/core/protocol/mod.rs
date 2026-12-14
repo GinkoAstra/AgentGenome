@@ -6,6 +6,7 @@ pub mod cri;
 pub mod entities;
 pub mod error;
 pub mod graph;
+pub mod image;
 pub mod model;
 pub mod ports;
 pub mod primitives;

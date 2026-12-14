@@ -222,19 +222,35 @@ pub struct Usage {
     pub provider_calls: Option<u64>,
     pub tool_calls: Option<u64>,
     pub tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
 }
 
 impl Usage {
+    pub fn uncached_input_tokens(&self) -> Option<u64> {
+        self.input_tokens
+            .map(|inp| inp.saturating_sub(self.cached_input_tokens.unwrap_or(0)))
+    }
+
     pub fn accumulate(&mut self, other: &Self) {
-        if let Some(v) = other.provider_calls {
-            self.provider_calls = Some(self.provider_calls.unwrap_or(0).saturating_add(v));
+        fn add_opt(dst: &mut Option<u64>, src: Option<u64>) {
+            if let Some(v) = src {
+                *dst = Some(dst.unwrap_or(0).saturating_add(v));
+            }
         }
-        if let Some(v) = other.tool_calls {
-            self.tool_calls = Some(self.tool_calls.unwrap_or(0).saturating_add(v));
-        }
-        if let Some(v) = other.tokens {
-            self.tokens = Some(self.tokens.unwrap_or(0).saturating_add(v));
-        }
+        add_opt(&mut self.provider_calls, other.provider_calls);
+        add_opt(&mut self.tool_calls, other.tool_calls);
+        add_opt(&mut self.tokens, other.tokens);
+        add_opt(&mut self.input_tokens, other.input_tokens);
+        add_opt(&mut self.cached_input_tokens, other.cached_input_tokens);
+        add_opt(&mut self.output_tokens, other.output_tokens);
+        add_opt(&mut self.reasoning_tokens, other.reasoning_tokens);
     }
 }
 

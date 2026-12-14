@@ -4,8 +4,8 @@
 
 use super::daemon::{ensure_daemon, resolve_home};
 use super::packages::{
-    RuntimeProfile, compile_with_profile, export_run_outputs, install_package_from_path,
-    install_package_from_run, list_packages, resolve_package_ref,
+    RuntimeProfile, export_run_outputs, install_package_from_path, install_package_from_run,
+    installed_packages, resolve_package_ref,
 };
 use crate::core::protocol::entities::DesiredRunState;
 use crate::core::protocol::{Error, Result};
@@ -55,7 +55,7 @@ pub async fn handle_rpc_message(msg: &Value, explicit_data_dir: Option<&Path>) -
                 "name": SERVER_NAME,
                 "version": SERVER_VERSION
             },
-            "instructions": "AgentGenome MCP server (`Package` · `Run` · `Artifact`). Call `ag_connect` first when `/agentgenome` is invoked to connect/auto-start the local daemon and discover installed SOP packages and active Runs."
+            "instructions": "AgentGenome MCP server (`Package` · `Run` · `Artifact`). Call `ag_connect` first to discover installed SOP packages and active Runs/services (e.g. `agent-hub`), `ag_channel` to message or approve nodes/services, and `ag_get_run_trace` for compact `ControlBrief` status."
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
@@ -66,14 +66,16 @@ pub async fn handle_rpc_message(msg: &Value, explicit_data_dir: Option<&Path>) -
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match dispatch_tool(name, &args, explicit_data_dir).await {
-                Ok(payload) => Ok(json!({
-                    "content": [{
-                        "type": "text",
-                        "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
-                    }],
-                    "structuredContent": payload,
-                    "isError": false
-                })),
+                Ok(payload) => {
+                    let text = if matches!(name, "ag_connect" | "ag_get_run_trace" | "ag_channel") {
+                        serde_json::to_string(&payload).unwrap_or_default()
+                    } else {
+                        serde_json::to_string_pretty(&payload).unwrap_or_default()
+                    };
+                    Ok(
+                        json!({"content":[{"type":"text","text":text}],"structuredContent":payload,"isError":false}),
+                    )
+                }
                 Err(err) => Ok(json!({
                     "content": [{
                         "type": "text",
@@ -116,7 +118,8 @@ fn tool_definitions() -> Value {
                     "package": { "type": "string", "description": "Installed package name (e.g. `release-guard`) or path to SOP directory" },
                     "pkg_dir": { "type": "string", "description": "Alias of `package` for directory path" },
                     "backend": { "type": "string", "description": "Optional backend override (qoder, claude, codex, pi)" },
-                    "model": { "type": "string", "description": "Optional model override" }
+                    "model": { "type": "string", "description": "Optional model override" },
+                    "reasoning_effort": { "type": "string", "description": "Optional reasoning effort level (e.g. low, medium, high, xhigh, ultra)" }
                 }
             }
         },
@@ -141,7 +144,8 @@ fn tool_definitions() -> Value {
                     "package": { "type": "string", "description": "Installed package name or local SOP directory (defaults to `create-sop`)" },
                     "pkg_dir": { "type": "string", "description": "Alias of `package`" },
                     "backend": { "type": "string" },
-                    "model": { "type": "string" }
+                    "model": { "type": "string" },
+                    "reasoning_effort": { "type": "string" }
                 }
             }
         },
@@ -163,13 +167,33 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ag_get_run_trace",
-            "description": "Read live progress, stage status, paused human startGate prompts, and verified output references for a Run.",
+            "description": "Read compact progress, native usage, target IDs and pending gates. Use full_trace only for detailed debugging.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "run_id": { "type": "string" }
+                    "run_id": { "type": "string" },
+                    "full_trace": { "type": "boolean", "default": false }
                 },
-                "required": ["run_id"]
+                "required": ["run_id"], "additionalProperties": false
+            }
+        },
+        {
+            "name": "ag_channel",
+            "description": "Send to one resumable node/agent or registered service. Use a stable msg_id per operation. Approve only after explicit confirmation with node_id and its expected_revision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "msg_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["send","approve"] },
+                    "node_id": { "type": "string" },
+                    "agent_id": { "type": "string" },
+                    "expected_revision": { "type": "integer" },
+                    "payload": {},
+                    "kind": { "type": "string" },
+                    "mode": { "type": "string" }
+                },
+                "required": ["run_id","action","msg_id"], "additionalProperties": false
             }
         },
         {
@@ -220,13 +244,20 @@ async fn dispatch_tool(
         let pkg_path = resolve_package_ref(&home, Some(pkg_ref))?;
         let backend = args.get("backend").and_then(Value::as_str);
         let model = args.get("model").and_then(Value::as_str);
-        let pkg = compile_with_profile(&pkg_path, backend, model, &profile)?;
+        let effort = args
+            .get("reasoning_effort")
+            .or_else(|| args.get("reasoningEffort"))
+            .and_then(Value::as_str);
+        let pkg = super::packages::compile_with_profile_and_effort(
+            &pkg_path, backend, model, effort, &profile,
+        )?;
         return Ok(json!({
             "ok": true,
             "name": pkg.name,
             "version": pkg.version,
             "backend": pkg.backend,
             "model": pkg.model,
+            "reasoning_effort": pkg.reasoning_effort,
             "has_pinned_runtime": pkg.has_pinned_runtime,
             "declared_inputs": pkg.declared_inputs,
             "nodes": pkg.graph.nodes.len(),
@@ -253,16 +284,30 @@ async fn dispatch_tool(
 
     match name {
         "ag_connect" => {
-            let packages = list_packages(&home, &profile)?;
-            let runs = daemon.client.list_runs().await.unwrap_or_default();
+            let mut installed = installed_packages(&home, &profile)?;
+            installed.sort_by_key(|p| !matches!(p.name.as_str(), "create-sop" | "agent-hub"));
+            let mut packages = Vec::new();
+            if !installed.iter().any(|p| p.name == "create-sop") {
+                let builtin = crate::core::protocol::yaml_lite::parse_yaml_doc(include_str!(
+                    "../../../examples/create-sop/genome.yaml"
+                ))?;
+                packages.push(json!({"name":"create-sop","namespace":"system","version":builtin["metadata"]["version"],"has_pinned_runtime":builtin["spec"]["runtime"]["requireExactModel"]}));
+            }
+            for p in installed.into_iter().take(12 - packages.len()) {
+                packages.push(json!({"name":p.name,"namespace":if matches!(p.name.as_str(),"create-sop"|"agent-hub"){"system"}else{"local"},"version":p.version,"has_pinned_runtime":p.has_pinned_runtime}));
+            }
+            let mut runs = daemon.client.list_runs().await?;
+            runs.sort_by_key(|r| {
+                r.status.phase.is_terminal() || r.spec.desired != DesiredRunState::Running
+            });
             let recent: Vec<Value> = runs
                 .iter()
-                .take(10)
+                .take(6)
                 .map(|r| {
                     json!({
                         "run_id": r.meta.id,
                         "name": r.spec.graph_name,
-                        "alias": r.spec.graph_alias,
+                        "workload_kind":r.spec.workload_kind,
                         "phase": r.status.phase,
                         "desired": r.spec.desired,
                         "view_url": format!("{ep}/trace/live?run={}", r.meta.id)
@@ -300,7 +345,13 @@ async fn dispatch_tool(
             let pkg_path = resolve_package_ref(&home, package_arg(args))?;
             let backend = args.get("backend").and_then(Value::as_str);
             let model = args.get("model").and_then(Value::as_str);
-            let pkg = compile_with_profile(&pkg_path, backend, model, &profile)?;
+            let effort = args
+                .get("reasoning_effort")
+                .or_else(|| args.get("reasoningEffort"))
+                .and_then(Value::as_str);
+            let pkg = super::packages::compile_with_profile_and_effort(
+                &pkg_path, backend, model, effort, &profile,
+            )?;
             for (_, bytes) in &pkg.blobs {
                 daemon
                     .client
@@ -319,7 +370,16 @@ async fn dispatch_tool(
             let req_id = format!("mcp-draft-{}-{}", pkg.name, uuid::Uuid::new_v4().simple());
             let run = daemon
                 .client
-                .create_draft_run(pkg.graph, seed_inputs, &req_id)
+                .submit_workload(
+                    crate::core::server::CreateRunRequest {
+                        graph: pkg.graph,
+                        inputs: seed_inputs,
+                        draft: true,
+                        request_id: req_id,
+                    },
+                    crate::core::protocol::entities::WorkloadKind::Run,
+                    super::packages::policy(&pkg_path)?,
+                )
                 .await?;
             Ok(json!({
                 "ok": true,
@@ -374,11 +434,29 @@ async fn dispatch_tool(
                 "view_url": format!("{ep}/trace/live?run={}", updated.meta.id)
             }))
         }
+        "ag_channel" => {
+            let mut msg = args.clone();
+            let id = msg
+                .as_object_mut()
+                .and_then(|m| m.remove("run_id"))
+                .ok_or_else(|| Error::invalid("missing run_id"))?;
+            daemon
+                .client
+                .teacher(
+                    id.as_str()
+                        .ok_or_else(|| Error::invalid("invalid run_id"))?,
+                    Some(&msg),
+                )
+                .await
+        }
         "ag_get_run_trace" => {
             let run_id = args
                 .get("run_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| Error::invalid("missing `run_id`"))?;
+            if args["full_trace"] != true {
+                return daemon.client.teacher(run_id, None).await;
+            }
             let trace_json = daemon.client.get_run_trace(run_id).await?;
             Ok(json!({
                 "ok": true,
@@ -396,31 +474,14 @@ async fn dispatch_tool(
                 .get("node_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| Error::invalid("missing `node_id`"))?;
-            let trace_val = daemon.client.get_run_trace(run_id).await?;
-            let expected_rev = trace_val
-                .get("nodes")
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter().find_map(|nv| {
-                        let nid = nv.pointer("/node/meta/id").and_then(Value::as_str)?;
-                        if nid == node_id {
-                            nv.pointer("/node/meta/revision").and_then(Value::as_u64)
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .ok_or_else(|| {
-                    Error::not_found(format!("node `{node_id}` not found in run `{run_id}`"))
-                })?;
-            let node = daemon.client.approve_gate(node_id, expected_rev).await?;
-            Ok(json!({
-                "ok": true,
-                "node_id": node.meta.id,
-                "revision": node.meta.revision,
-                "gate_approved": node.status.gate_approved,
-                "view_url": format!("{ep}/trace/live?run={run_id}")
-            }))
+            // Legacy approval must remain usable beyond the compact gate window.
+            let brief = daemon.client.get_run_trace(run_id).await?;
+            let expected = brief["pending_gates"]
+                .as_array()
+                .and_then(|g| g.iter().find(|n| n["node_id"] == node_id))
+                .and_then(|n| n["revision"].as_u64())
+                .ok_or_else(|| Error::invalid("gate not pending"))?;
+            daemon.client.teacher(run_id,Some(&json!({"action":"approve","msg_id":uuid::Uuid::new_v4().to_string(),"node_id":node_id,"expected_revision":expected}))).await
         }
         "ag_export_outputs" => {
             let run_id = args

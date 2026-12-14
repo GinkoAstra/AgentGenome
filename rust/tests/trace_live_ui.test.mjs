@@ -262,3 +262,53 @@ test("not_applied Draft Run renders dashed draft SVG cards, verifier source fold
   assert.match(dtWorker, /spec\/verify_review\.py/);
   assert.match(dtPhase, /def main\(\):/);
 });
+
+test("ControlBrief preserves codes, hints, refs and unknown counters without inline styles", () => {
+  const m = structuredClone(sampleMetrics);
+  for (const [code, label] of [[100,"Ready"],[200,"Ok"],[300,"Revise"],[301,"Rollback"],[400,"Blocked"],[500,"Failed"]]) {
+    m.phases[0].brief = { status: code, summary: "<done>", checkpoints: ["<check>"], action_hint: "review again", refs: ["body"] };
+    const html = detailHTML(m, "phase:run-1:prep", 0);
+    assert.ok(html.includes(code + " " + label));
+    assert.match(html,/&lt;done&gt;[\s\S]*&lt;check&gt;[\s\S]*review again/);
+    assert.match(html,/data-ref="body"/);
+    assert.doesNotMatch(html,/<done>|<check>|\sstyle\s*=/i);
+  }
+  assert.notEqual(fmtNum(null),fmtNum(0));
+});
+test("return edges use independent round counts and dashed routes in both directions",()=>{
+  const m = structuredClone(sampleMetrics);
+  m.edges = [300,301].map(when=>({from:["cook"],to:["prep"],when,max_rounds:4}));
+  m.phases[1].rounds = {0:1,1:2};
+  for (const dir of ["LR","BT"]){
+    const svg=overviewHTML(m,null,dir);
+    assert.match(svg,/300 Revise · 1\/4/);
+    assert.match(svg,/301 Rollback · 2\/4/);
+    assert.equal(svg.match(/class="dag-edge return"/g).length,2);
+    assert.doesNotMatch(svg,/NaN|\sstyle\s*=/i);
+  }
+});
+test("nested runs expose descendant gates and data-plane events through escaped controls",()=>{
+  const m=structuredClone(sampleMetrics);
+  m.children=[{run_id:"r2",parent_run_id:"run-1",title:"child",status:"running"},{run_id:"r3",parent_run_id:"r2",title:"grandchild",status:"pending"}];
+  m.pending_gates=[{run_id:"r3",prompt:"<please approve>"}];
+  const h=detailHTML(m,m.follow_target,0);
+  assert.match(h,/child[\s\S]*grandchild[\s\S]*&lt;please approve&gt;/);
+  assert.match(h,/data-events=/);
+  assert.doesNotMatch(h,/<please approve>|\sstyle\s*=/i);
+});
+
+test("same logical reference invalidates across revisions and parallel return lanes clear adjacent cards",()=>{
+  const m=structuredClone(sampleMetrics);
+  m.phases[0].brief={status:300,refs:["report"],summary:"revise"};
+  for(const version of ["first","second"]){
+    m.phases[0].ref_versions={report:version};
+    assert.ok(detailHTML(m,"phase:run-1:prep",0).includes('data-version="'+version+'"'));
+  }
+  m.phases.push({...m.phases[0],phase_id:"run-1:parallel",title:"parallel"});
+  m.edges=[{when:300,from:["cook"],to:["prep"],max_rounds:3}];
+  const svg=overviewHTML(m);
+  const box=svg.match(/<rect x="([\d.]+)" y="[\d.]+" width="([\d.]+)" [^>]*data-select-phase="run-1:parallel"/);
+  const lane=svg.match(/d="M[^"]+ H([\d.]+) V[\d.]+ H[\d.]+" class="dag-edge return"/);
+  assert.ok(box && lane);
+  assert.ok(+lane[1] < +box[1] || +lane[1] > +box[1]+ +box[2]);
+});

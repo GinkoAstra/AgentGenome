@@ -132,6 +132,26 @@ spec:
 
 ---
 
+### 2.3 Fixed HTTP service addresses
+
+A daemon that serves HTTP declares a single address in its package. For example, apply the following package with `agentgenome daemon apply hub` after adding its nodes.
+
+```yaml
+metadata:
+  name: hub
+spec:
+  policy:
+    endpoint: http://127.0.0.1:8101/events
+```
+
+A consumer declares `spec.policy.uses: [hub]` and sends a POST to `$AGENTGENOME_ENDPOINT/v1/data/hub` with its usual bearer token. The Sidecar forwards the request to the declared path. A daemon without an HTTP service can omit the endpoint. If the package leaves it out, `--service-endpoint URL` can supply it at deployment. A conflicting flag or duplicate live service name fails admission.
+
+Use a local IP address or `localhost` (pinned to `127.0.0.1`) and a nonzero TCP port. HTTP defaults to port 80. The first allocated root worker's entry that owns the listener receives `AG_SERVICE_NAME`, `AG_SERVICE_ENDPOINT`, `AG_SERVICE_HOST` and `AG_SERVICE_PORT`. Bind to that exact host and port. On Linux, agentd checks socket ownership via `/proc` before publishing the route. This checks TCP readiness only. A missing or incorrect listener fails startup after five seconds at most. There is no automatic port selection.
+
+Control-plane reconnection preserves a live process. A restarted service must bind the same address. Agent messages preserve a dispatched container's routing and lifecycle. Completed one-shot containers cannot be woken by a mention.
+
+To move a service, run `agentgenome daemon stop RUN_ID`, wait for the service to exit, update its declaration and deploy it again. Restart affected consumers to pick up the new address. Existing runs retain their original binding and fail closed if the service moves.
+
 ## 3. Six Zero-Token `Compiler` Admission Gates
 
 Running `agentgenome compile <PKG_DIR>` executes `core::protocol::compiler::compile_package` (zero external YAML crate dependencies) and enforces 6 static gates before any Run or Draft can be created:

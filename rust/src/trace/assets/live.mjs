@@ -394,6 +394,37 @@ export function overviewHTML(M, selTarget = null, dagDir = "LR") {
     });
   }
 
+  // Return routes get their own lanes outside the forward graph.
+  const floor = svgH, right = svgW;
+  let lane = 0;
+  (M.edges || []).forEach((edge, index) => {
+    if (edge.when !== 300 && edge.when !== 301) return;
+    for (const source of edge.from) for (const target of edge.to) {
+      const p = byTitle.get(source);
+      const src = nodeBoxes.get(p?.phase_id), dst = nodeBoxes.get(byTitle.get(target)?.phase_id);
+      if (!src || !dst) continue;
+      const title = briefLabel(edge.when) + " · " + (p.rounds?.[index] ?? 0) + "/" + (edge.max_rounds ?? 1);
+      const y = floor + 14 + lane * 26, x = right + 22 + lane * 28;
+      let path, label;
+      if (dir === "LR") {
+        const start = src.x + src.w + 24, end = dst.x - 24;
+        path = "M" + (src.x + src.w) + "," + (src.y + src.h - 14) + " H" + start +
+          " V" + y + " H" + end + " V" + (dst.y + dst.h - 14) + " H" + dst.x;
+        label = 'x="' + (start + end) / 2 + '" y="' + (y - 5) + '"';
+        svgH = y + 10;
+      } else {
+        const start = src.y - 18, end = dst.y + Math.max(...[...nodeBoxes.values()].filter(b => b.y === dst.y).map(b => b.h)) + 18;
+        path = "M" + (src.x + src.w - 20) + "," + src.y + " V" + start + " H" + x +
+          " V" + end + " H" + (dst.x + dst.w - 20) + " V" + (dst.y + dst.h);
+        label = 'transform="translate(' + (x - 6) + ' ' + (start + end) / 2 + ') rotate(-90)"';
+        svgW = x + 12;
+      }
+      edgesSvg += '<path d="' + path + '" class="dag-edge return" marker-end="url(#dagArrGate)"/>';
+      labelsSvg += '<text ' + label + ' text-anchor="middle" class="return-label">' + esc(title) + '</text>';
+      lane++;
+    }
+  });
+
   // Render Starting Material & Target Output pills
   matItems.forEach((m) => {
     const b = matBoxes.get(m.label);
@@ -660,6 +691,53 @@ function budgetBar(label, used, max) {
     tone + " " + widthBucket(pct) + '"></bar></span><span>' + fmtNum(used) + " / " + max + "</span></div>";
 }
 
+function briefLabel(code) {
+  const names = {100:"Ready", 200:"Ok", 300:"Revise", 301:"Rollback", 400:"Blocked", 500:"Failed"};
+  return names[code] ? code + " " + names[code] : "未知状态";
+}
+
+function runTree(M) {
+  const link = (id, name) => '<a href="/trace/live?run=' + encodeURIComponent(id) + '">' + esc(name) + '</a>';
+  const children = M.children || [], gates = M.pending_gates || [];
+  let html = M.parent_run_id ? '<p class="run-parent">' + link(M.parent_run_id, "← 返回父任务") + '</p>' : "";
+  if (!children.length && !gates.length) return html;
+  const visited = new Set();
+  function branch(id) {
+    if (visited.has(id)) return "";
+    visited.add(id);
+    let body = gates.filter(g => g.run_id === id).map(g => '<div class="gate-note">⏸ ' + esc(g.prompt) + '</div>').join("");
+    for (const c of children.filter(c => c.parent_run_id === id)) {
+      body += '<div class="run-branch">' + link(c.run_id, disp(c.alias,c.title)) +
+        ' <span class="dim">' + esc(c.status) + '</span>' + branch(c.run_id) + '</div>';
+    }
+    return body;
+  }
+  return html + '<details open class="hs-code-fold runs-fold"><summary>子任务 ' + children.length +
+    ' · 待放行 ' + gates.length + '</summary>' + branch(M.run.run_id) + '</details>';
+}
+
+function briefPanel(M, ph, agents) {
+  let html = runTree(M);
+  const brief = ph?.brief;
+  if (brief) {
+    html += '<section class="brief"><strong class="brief-badge b' + esc(brief.status) + '">' +
+      esc(briefLabel(brief.status)) + '</strong> ' + esc(brief.summary);
+    if (brief.checkpoints?.length) html += '<ul>' + brief.checkpoints.map(c => '<li>' + esc(c) + '</li>').join("") + '</ul>';
+    if (brief.action_hint) html += '<p>下一步 · ' + esc(brief.action_hint) + '</p>';
+    for (const ref of brief.refs || []) {
+      html += '<details class="hs-code-fold" data-version="' + esc(ph.ref_versions?.[ref]) + '" data-node="' + esc(ph.phase_id) + '" data-ref="' + esc(ref) +
+        '"><summary>正文 · ' + esc(ref) + '</summary><pre class="hs-code"></pre></details>';
+    }
+    html += '</section>';
+  }
+  for (const ag of agents) {
+    if (ag.phase === "not_applied" || !ag.agent_id || !ag.delivered_seq) continue;
+    html += '<details class="hs-code-fold" data-events="' + esc(ag.agent_id) + '"><summary>事件流 · ' +
+      esc(disp(ag.alias,ag.name)) + '</summary><pre class="hs-code"></pre></details>';
+  }
+  return html;
+}
+
 function phaseDetailHTML(M, ph, tick) {
   const stTone = ph.status === "failed" ? " err" : ph.status === "running" ? " warn" : ph.status === "done" ? " ok" : ph.status === "not_applied" ? " draft" : "";
   let h = '<div class="hs-pane-hdr"><span><span class="hs-zone-num">③ INSPECTOR</span> 阶段契约与内部工序</span></div>';
@@ -672,6 +750,7 @@ function phaseDetailHTML(M, ph, tick) {
   if (ph.gate_waiting || ph.gate_prompt) h += '<span class="hs-chip warn">⏸含人工门禁</span>';
   h += "</div>";
 
+  h += briefPanel(M, ph, (M.workers || []).filter(w => w.phase_id === ph.phase_id).flatMap(w => w.agents || []));
   if (ph.gate_prompt) {
     h += '<div class="hs-gate-box">⏸ 人工放行条件 (startGate)：' + esc(ph.gate_prompt) + "</div>";
   }
@@ -723,7 +802,7 @@ export function detailHTML(M, selTarget, tick) {
     if (ph) return phaseDetailHTML(M, ph, tick);
   }
   const w = findWorker(M, selTarget) || findWorker(M, M.follow_target);
-  if (!w) return '<div class="hs-pane-hdr"><span><span class="hs-zone-num">③ INSPECTOR</span> 详情检视</span></div><span class="dim">（选中上方工件节点或左侧 Worker Pod 查看详情）</span>';
+  if (!w) return runTree(M) + '<div class="hs-pane-hdr"><span><span class="hs-zone-num">③ INSPECTOR</span> 详情检视</span></div><span class="dim">（选中上方工件节点或左侧 Worker Pod 查看详情）</span>';
   const ph = phases.find((p) => p.phase_id === w.phase_id) || findPhase(M, w.phase_id);
   const subs = (M.workers || []).filter((c) => c.parent_worker_id === w.worker_id);
 
@@ -732,6 +811,7 @@ export function detailHTML(M, selTarget, tick) {
   h += '<div class="hs-dhead"><div class="hs-dtitle"><span class="' + cls(w.status) + '">' + glyph(w.status, tick) + "</span> " +
     (ph ? dispWithCode(ph.alias, ph.title) + " / " : "") + dispWithCode(w.alias, w.title) + "</div></div>";
 
+  h += briefPanel(M, ph, w.agents || []);
   const stTone = w.status === "failed" ? " err" : w.status === "running" ? " warn" : w.status === "done" ? " ok" : w.status === "not_applied" ? " draft" : "";
   h += '<div><span class="hs-chip' + stTone + '">' +
     esc(w.status === "not_applied" ? "not_applied · 草案未执行" : w.status) + "</span>" +
@@ -857,10 +937,40 @@ if (typeof document !== "undefined") {
     if (el) { el.textContent = msg; el.className = "live-status" + (kind ? " " + kind : ""); }
   };
 
+  const pages = new Map();
+  const foldKey = d => JSON.stringify([currentRunId, d.dataset.node, d.dataset.ref, d.dataset.version, d.dataset.events, d.querySelector("summary")?.textContent]);
+  async function readFold(d) {
+    if (!d.open || (!d.dataset.events && !d.dataset.ref)) return;
+    const key = foldKey(d);
+    if (!pages.has(key)) pages.set(key,{ text:"", next:0 });
+    const page = pages.get(key);
+    const pre = d.querySelector("pre");
+    pre.textContent = page.text || "加载中…";
+    if (page.busy || page.done) return;
+    page.busy = true;
+    try {
+      const url = d.dataset.events
+        ? "/trace/view/agents/" + encodeURIComponent(d.dataset.events) + "/events?cursor=" + page.next
+        : "/trace/view/nodes/" + encodeURIComponent(d.dataset.node) + "/body?key=" + encodeURIComponent(d.dataset.ref) + (d.dataset.version ? "&version=" + encodeURIComponent(d.dataset.version) : "");
+      const data = await getJson(url);
+      page.text = d.dataset.events ? (page.text + data.text).slice(-262144) : data.text;
+      page.done = !d.dataset.events || (data.source === "archive" && data.next === page.next);
+      page.next = data.next;
+      pre.textContent = page.text || "暂无内容";
+    } catch (err) {
+      pre.textContent = err.message;
+    } finally {
+      page.busy = false;
+    }
+  }
+  document.addEventListener("toggle", e => {
+    if (e.target.matches("details[data-events],details[data-ref]")) readFold(e.target);
+  }, true);
+
   function captureViewState() {
     const folds = new Map();
     document.querySelectorAll("#hsBody details.hs-code-fold").forEach((d) => {
-      const k = d.querySelector("summary")?.textContent || "";
+      const k = foldKey(d);
       if (k) folds.set(k, d.open);
     });
     return {
@@ -876,7 +986,7 @@ if (typeof document !== "undefined") {
   function restoreViewState(st) {
     if (!st) return;
     document.querySelectorAll("#hsBody details.hs-code-fold").forEach((d) => {
-      const k = d.querySelector("summary")?.textContent || "";
+      const k = foldKey(d);
       if (k && st.folds.has(k)) d.open = st.folds.get(k);
     });
     if ($(".hs-dag-wrap")) { $(".hs-dag-wrap").scrollLeft = st.ovL; $(".hs-dag-wrap").scrollTop = st.ovT; }
@@ -931,13 +1041,16 @@ if (typeof document !== "undefined") {
     if (!currentRunId || inflight) return;
     inflight = true;
     try {
-      const res = await getJson("/trace/view/runs/" + encodeURIComponent(currentRunId) + "/trace");
+      const requested = currentRunId;
+      const res = await getJson("/trace/view/runs/" + encodeURIComponent(requested) + "/trace");
+      if (requested !== currentRunId) return;
       const snap = JSON.stringify(res.metrics);
       const unchanged = snap === lastMetricsJson && res.metrics.run.status !== "running";
       metrics = res.metrics;
       lastMetricsJson = snap;
       setStatus("实时 · seq " + (metrics.seq || 0), "ok");
       if (!unchanged) render();
+      else document.querySelectorAll("details[data-events][open]").forEach(readFold);
     } catch (e) {
       setStatus("重试中：" + e.message, "err");
     } finally {
@@ -948,6 +1061,7 @@ if (typeof document !== "undefined") {
   function selectRun(id) {
     if (!id || id === "__none__") return;
     currentRunId = id;
+    pages.clear();
     selTarget = null;
     lastMetricsJson = "";
     followOn = true;
@@ -984,7 +1098,8 @@ if (typeof document !== "undefined") {
         sel.appendChild(o);
       });
       const qs = new URLSearchParams(location.search).get("run");
-      const pick = (qs && runs.some((r) => r.run_id === qs)) ? qs : runs[0].run_id;
+      const pick = currentRunId || qs || runs[0].run_id;
+      if (!runs.some(r => r.run_id === pick)) sel.add(new Option(pick, pick));
       sel.value = pick;
       selectRun(pick);
     } catch (e) {

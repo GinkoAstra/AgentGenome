@@ -4,12 +4,12 @@ export const NODE_COPY = {
   define: {
     label: "Freeze",
     title: "Definition + inputs",
-    text: "Publishing freezes the Graph /2 definition. Uploading the source data creates an immutable, content-addressed input artifact."
+    text: "The package defines the order of work. Source data is stored as an immutable input artifact."
   },
   clean: {
     label: "Clean",
     title: "Candidate-producing Worker",
-    text: "The Pi Worker normalizes names and emails, removes invalid and duplicate rows, then publishes clean.json as a candidate."
+    text: "The cleaning step normalizes names and emails, removes invalid and duplicate rows, then publishes clean.json as a candidate."
   },
   "clean-review": {
     label: "Check",
@@ -19,7 +19,7 @@ export const NODE_COPY = {
   profile: {
     label: "Profile",
     title: "Dependent Worker",
-    text: "This stage starts after cleaning is accepted. It counts rows and domains from the accepted clean.json, not from an arbitrary draft."
+    text: "This stage starts after cleaning is accepted. It counts rows and domains from the accepted clean.json."
   },
   "profile-review": {
     label: "Check",
@@ -33,7 +33,7 @@ export const NODE_COPY = {
   }
 };
 
-const FINAL_CLEAN = `{
+export const FINAL_CLEAN = `{
   "rows": [
     {"name": "Alice", "email": "alice@example.com"},
     {"name": "Bob", "email": "bob@example.com"},
@@ -57,7 +57,7 @@ const sharedStart = [
     at: "00:00",
     kind: "definition",
     title: "Graph definition published",
-    description: "The clean → profile SOP is validated and frozen as a content-addressed Graph /2 definition.",
+    description: "The compiler resolves the workflow and checks the dependency between cleaning and profiling.",
     node: "define",
     changes: {define: "active"}
   },
@@ -81,7 +81,7 @@ const sharedStart = [
     at: "00:02",
     kind: "execution",
     title: "Clean Worker started",
-    description: "The Scheduler binds a Worker to the clean Node. Frozen inputs are provided as read-only artifacts; native CLI tools keep the host's configured permissions.",
+    description: "The cleaning worker reads six contacts, normalizes email addresses and checks for duplicates.",
     node: "clean",
     changes: {clean: "active"}
   }
@@ -91,7 +91,7 @@ const cleanCandidate = {
   at: "00:08",
   kind: "candidate",
   title: "Candidate submitted · round 1",
-  description: "The Worker publishes clean.json and submits a candidate. The Node is still waiting for review—not complete.",
+  description: "The worker submits clean.json. The next stage waits for the checker to validate the rows and counters.",
   node: "clean",
   changes: {clean: "review", "clean-review": "active"},
   artifact: FINAL_CLEAN
@@ -128,7 +128,7 @@ const profileAndDelivery = [
     at: "00:24",
     kind: "delivery",
     title: "Run complete · outputs accepted",
-    description: "Both business stages have accepted artifacts. The run now has a traceable delivery, not merely a model claiming success.",
+    description: "Both stages passed their checks. The cleaned contacts and domain counts are ready to export.",
     node: "delivery",
     changes: {delivery: "accepted"},
     artifact: `${FINAL_CLEAN}\n\n--- profile.json ---\n${FINAL_PROFILE}`
@@ -146,7 +146,7 @@ export const SCENARIOS = {
         at: "00:11",
         kind: "accepted",
         title: "Clean candidate accepted",
-        description: "The Checker's accept receipt matches its independent recomputation. The Scheduler then persists the accepted candidate as the clean Node output.",
+        description: "The checker confirms three unique contacts, two invalid rows and one duplicate. The profile step can now read clean.json.",
         node: "clean-review",
         changes: {clean: "accepted", "clean-review": "accepted"},
         artifact: FINAL_CLEAN
@@ -167,7 +167,7 @@ export const SCENARIOS = {
         at: "00:11",
         kind: "revise",
         title: "Checker rejects the audit count",
-        description: "The rows are correct, but duplicate_rows must be 1. The Checker returns revise with concrete feedback tied to round 1.",
+        description: "The first audit missed a duplicate. The checker requests a corrected count before profiling can start.",
         node: "clean-review",
         changes: {clean: "revise", "clean-review": "revise"},
         artifact: `{
@@ -215,7 +215,7 @@ export class RunModel {
   }
 
   reset(scenario = this.scenario) {
-    if (!SCENARIOS[scenario]) {
+    if (!Object.hasOwn(SCENARIOS, scenario)) {
       throw new Error(`Unknown scenario: ${scenario}`);
     }
     this.scenario = scenario;

@@ -27,6 +27,9 @@ __pycache__/
 .workspace/
 .refactor/
 .refactor-channel/
+.fixed-channel/
+.codex-test/
+.review/
 .agent-feedback/
 .architecture-lens/
 /AgentGenome-article/

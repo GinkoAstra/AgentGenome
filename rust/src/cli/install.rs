@@ -1,5 +1,5 @@
 //! Multi-host `/agentgenome` installer (`qoder`, `claude`, `codex`, `pi`) and embedded
-//! `create-sop` v0.3.0 package materializer so standalone release binaries work anywhere.
+//! `create-sop` v0.8.0 package materializer so standalone release binaries work anywhere.
 
 use super::daemon::resolve_home;
 use super::packages::RuntimeProfile;
@@ -31,9 +31,10 @@ You are operating the user's local **AgentGenome** workflow control plane across
 
 ## Standard Lifecycle Workflows
 1. **Create a Reusable SOP (`create-sop` -> `Package`):**
-   - Save the user's plain-language requirement to a workspace file (e.g. `.agentgenome-tmp/raw_requirement.md`) and any existing script paths to `.agentgenome-tmp/existing_materials.json` (`{\"scripts\": []}` if none).
-   - Draft & apply `create-sop` via `ag_draft_package` (`package: \"create-sop\"`) -> `ag_apply_run`.
-   - Once `create-sop` succeeds, call `ag_install_package` with `from_run_id` to register the verified `package_archive` into `~/.agentgenome/packages/<name>` so it is permanently reusable across future sessions, and share its `not_applied` `/trace/live` preview link.
+   - Save the requirement or an existing blueprint with the target step number to `.agentgenome-tmp/raw_requirement.md`. Save the materials as `.agentgenome-tmp/existing_materials.json`. Use `{\"deterministic_scripts\":[]}` for no scripts. For reusable scripts include relative names and their approved UTF-8 sources keyed by name in `embedded_script_contents`. Keep private data out of the package.
+   - Draft `create-sop` via `ag_draft_package`. Show the preview before applying with `ag_apply_run` and both inputs.
+   - At the `build_package` approval gate, present `decision_brief`, including numbered steps, dependencies, default choices, a success and failure example, and any external writes. Explain which steps use native scripts, model judgment, approval or deferred work. Refine specific steps in a new draft or use `ag_approve_gate` after explicit approval.
+   - Report the `package_archive` and its checks. Synthetic samples validate each verifier. Explain which workflow actions have actually run. With installation authorized, call `ag_install_package` with `from_run_id`, then `ag_draft_package` for the installed package and share its `view_url`.
 2. **Preview Any SOP at `0` Tokens (`Package` -> Draft `Run`):**
    - Call `ag_draft_package` with `package` set to an installed package name (e.g. `\"release-guard\"`) or a local directory path, and share the returned `view_url` (`<endpoint>/trace/live?run=<RUN_ID>`).
 3. **Execute, Approve Human Gates & Export Deliverables (`Run` -> `Artifact`):**
@@ -48,56 +49,28 @@ const EMBEDDED_CREATE_SOP: &[(&str, &str)] = &[
         include_str!("../../../examples/create-sop/genome.yaml"),
     ),
     (
-        "agents/dag-architect.md",
-        include_str!("../../../examples/create-sop/agents/dag-architect.md"),
+        "agents/clarifier.md",
+        include_str!("../../../examples/create-sop/agents/clarifier.md"),
     ),
     (
-        "agents/dag-auditor.md",
-        include_str!("../../../examples/create-sop/agents/dag-auditor.md"),
+        "agents/package-author.md",
+        include_str!("../../../examples/create-sop/agents/package-author.md"),
     ),
     (
-        "agents/draft-registrar.md",
-        include_str!("../../../examples/create-sop/agents/draft-registrar.md"),
+        "mounts/reference/minimal-recipe.md",
+        include_str!("../../../examples/create-sop/mounts/reference/minimal-recipe.md"),
     ),
     (
-        "agents/pkg-builder.md",
-        include_str!("../../../examples/create-sop/agents/pkg-builder.md"),
+        "mounts/scripts/smoke_package.py",
+        include_str!("../../../examples/create-sop/mounts/scripts/smoke_package.py"),
     ),
     (
-        "agents/scope-analyst.md",
-        include_str!("../../../examples/create-sop/agents/scope-analyst.md"),
+        "spec/verify_brief.py",
+        include_str!("../../../examples/create-sop/spec/verify_brief.py"),
     ),
     (
-        "agents/sop-reviewer.md",
-        include_str!("../../../examples/create-sop/agents/sop-reviewer.md"),
-    ),
-    (
-        "mounts/scripts/check_static_rules.py",
-        include_str!("../../../examples/create-sop/mounts/scripts/check_static_rules.py"),
-    ),
-    (
-        "mounts/scripts/run_verifier_selftest.py",
-        include_str!("../../../examples/create-sop/mounts/scripts/run_verifier_selftest.py"),
-    ),
-    (
-        "mounts/scripts/validate_dag_spec.py",
-        include_str!("../../../examples/create-sop/mounts/scripts/validate_dag_spec.py"),
-    ),
-    (
-        "mounts/spec/package_rules.json",
-        include_str!("../../../examples/create-sop/mounts/spec/package_rules.json"),
-    ),
-    (
-        "spec/verify_blueprint.py",
-        include_str!("../../../examples/create-sop/spec/verify_blueprint.py"),
-    ),
-    (
-        "spec/verify_draft_receipt.py",
-        include_str!("../../../examples/create-sop/spec/verify_draft_receipt.py"),
-    ),
-    (
-        "spec/verify_package_bundle.py",
-        include_str!("../../../examples/create-sop/spec/verify_package_bundle.py"),
+        "spec/verify_package.py",
+        include_str!("../../../examples/create-sop/spec/verify_package.py"),
     ),
     (
         "tests/sample-requirement/existing_materials.json",
@@ -142,6 +115,17 @@ impl HostClient {
 
 pub fn materialize_builtin_packages(ag_home: &Path) -> Result<PathBuf> {
     let pkg_root = ag_home.join("packages").join("create-sop");
+    let expected: std::collections::BTreeSet<&Path> = EMBEDDED_CREATE_SOP
+        .iter()
+        .map(|(rel, _)| Path::new(rel))
+        .collect();
+    if let Ok(meta) = fs::symlink_metadata(&pkg_root) {
+        if meta.file_type().is_dir() {
+            prune_stale_builtin_files(&pkg_root, &pkg_root, &expected)?;
+        } else {
+            fs::remove_file(&pkg_root)?;
+        }
+    }
     for (rel, content) in EMBEDDED_CREATE_SOP {
         let target = pkg_root.join(rel);
         if let Some(parent) = target.parent() {
@@ -156,6 +140,34 @@ pub fn materialize_builtin_packages(ag_home: &Path) -> Result<PathBuf> {
         }
     }
     Ok(pkg_root)
+}
+
+fn prune_stale_builtin_files(
+    root: &Path,
+    dir: &Path,
+    expected: &std::collections::BTreeSet<&Path>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            prune_stale_builtin_files(root, &path, expected)?;
+            if fs::read_dir(&path)?.next().is_none() {
+                let _ = fs::remove_dir(&path);
+            }
+        } else {
+            let keep = ft.is_file()
+                && path
+                    .strip_prefix(root)
+                    .ok()
+                    .is_some_and(|rel| expected.contains(rel));
+            if !keep {
+                fs::remove_file(&path)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn user_home() -> Result<PathBuf> {
@@ -195,6 +207,92 @@ fn mcp_args(explicit_data_dir: Option<&Path>) -> Vec<String> {
     a
 }
 
+fn config_snapshot(path: &Path) -> Result<(fs::File, String)> {
+    let dir = fs::File::open(
+        path.parent()
+            .ok_or_else(|| Error::invalid("missing config directory"))?,
+    )?;
+    dir.lock()?;
+    let raw = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => fs::read_to_string(path)?,
+        Ok(_) => return Err(Error::invalid("config must be a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    Ok((dir, raw))
+}
+
+fn replace_config(path: &Path, original: &str, body: String) -> Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::invalid("missing config directory"))?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.is_file() {
+            return Err(Error::invalid("config must be a regular file"));
+        }
+        if fs::read(path)? == body.as_bytes() {
+            return Ok(());
+        }
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(body.as_bytes())?;
+    temp.as_file().sync_all()?;
+    match fs::read_to_string(path) {
+        Ok(current) if current == original => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && original.is_empty() => {}
+        _ => return Err(Error::invalid("configuration changed concurrently")),
+    }
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Keep this branch independent of package extraction, Skills and RuntimeProfile.
+pub(super) fn mcp_only(
+    client: Option<&str>,
+    root: Option<&Path>,
+    data: Option<&Path>,
+    remove: bool,
+) -> Result<()> {
+    let home = user_home()?;
+    let exe = std::env::current_exe()?;
+    let base = |client| {
+        root.map(Path::to_owned)
+            .unwrap_or_else(|| default_host_root(client, &home))
+    };
+    let gemini = root
+        .map(Path::to_owned)
+        .unwrap_or_else(|| home.join(".gemini"));
+    let path = match client {
+        Some("agy") => gemini.join("config/mcp_config.json"),
+        Some("gemini") => gemini.join("settings.json"),
+        Some("qoder") => base(HostClient::Qoder).join("settings.json"),
+        Some("claude") => root.unwrap_or(&home).join(".claude.json"),
+        Some("codex") => {
+            let path = base(HostClient::Codex).join("config.toml");
+            return if remove {
+                remove_codex_toml(&path)
+            } else {
+                upsert_codex_toml(&path, &exe, data)
+            };
+        }
+        Some("pi") => {
+            return Err(Error::invalid(
+                "pi --mcp-only unsupported: no native MCP config",
+            ));
+        }
+        _ => {
+            return Err(Error::invalid(
+                "--mcp-only requires exactly one --client agy|gemini|codex|qoder|claude",
+            ));
+        }
+    };
+    if remove {
+        remove_json_mcp_entry(&path)
+    } else {
+        upsert_json_mcp_entry(&path, &exe, data, client == Some("claude"))
+    }
+}
 fn upsert_json_mcp_entry(
     json_path: &Path,
     exe: &Path,
@@ -204,28 +302,13 @@ fn upsert_json_mcp_entry(
     if let Some(parent) = json_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut root_obj: Map<String, Value> = if json_path.exists() {
-        let raw = fs::read_to_string(json_path)?;
-        if raw.trim().is_empty() {
-            Map::new()
-        } else {
-            serde_json::from_str::<Value>(&raw)
-                .map_err(|e| {
-                    Error::invalid(format!("invalid JSON in `{}`: {e}", json_path.display()))
-                })?
-                .as_object()
-                .cloned()
-                .ok_or_else(|| {
-                    Error::invalid(format!(
-                        "`{}` root must be a JSON object",
-                        json_path.display()
-                    ))
-                })?
-        }
-    } else {
+    let (_guard, raw) = config_snapshot(json_path)?;
+    let mut root_obj: Map<String, Value> = if raw.trim().is_empty() {
         Map::new()
+    } else {
+        serde_json::from_str(&raw)
+            .map_err(|e| Error::invalid(format!("invalid JSON object: {e}")))?
     };
-
     let servers_val = root_obj
         .entry("mcpServers".to_owned())
         .or_insert_with(|| json!({}));
@@ -246,7 +329,7 @@ fn upsert_json_mcp_entry(
 
     let body = serde_json::to_string_pretty(&Value::Object(root_obj))
         .map_err(|e| Error::internal(format!("serialize JSON: {e}")))?;
-    fs::write(json_path, body + "\n")?;
+    replace_config(json_path, &raw, body + "\n")?;
     Ok(())
 }
 
@@ -254,28 +337,36 @@ fn remove_json_mcp_entry(json_path: &Path) -> Result<()> {
     if !json_path.exists() {
         return Ok(());
     }
-    let raw = fs::read_to_string(json_path)?;
+    let (_guard, raw) = config_snapshot(json_path)?;
     let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
         return Ok(());
     };
     if let Some(servers) = val.get_mut("mcpServers").and_then(Value::as_object_mut) {
-        servers.remove("agentgenome");
+        if servers.remove("agentgenome").is_none() {
+            return Ok(());
+        }
         let body = serde_json::to_string_pretty(&val)
             .map_err(|e| Error::internal(format!("serialize JSON: {e}")))?;
-        fs::write(json_path, body + "\n")?;
+        replace_config(json_path, &raw, body + "\n")?;
     }
     Ok(())
 }
 
-fn strip_toml_managed_block(src: &str) -> String {
+fn strip_toml_managed_block(src: &str) -> Result<String> {
     let mut out = String::new();
     let mut skipping = false;
     for line in src.lines() {
         if line.trim() == TOML_BEGIN {
+            if skipping {
+                return Err(Error::invalid("nested MCP markers"));
+            }
             skipping = true;
             continue;
         }
         if line.trim() == TOML_END {
+            if !skipping {
+                return Err(Error::invalid("unmatched MCP marker"));
+            }
             skipping = false;
             continue;
         }
@@ -284,19 +375,46 @@ fn strip_toml_managed_block(src: &str) -> String {
             out.push('\n');
         }
     }
-    out
+    if skipping {
+        return Err(Error::invalid("incomplete MCP block"));
+    }
+    Ok(out)
 }
 
 fn upsert_codex_toml(toml_path: &Path, exe: &Path, explicit_data_dir: Option<&Path>) -> Result<()> {
     if let Some(parent) = toml_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let existing = if toml_path.exists() {
-        fs::read_to_string(toml_path)?
-    } else {
-        String::new()
-    };
-    let mut base = strip_toml_managed_block(&existing);
+    let (_guard, existing) = config_snapshot(toml_path)?;
+    let mut base = strip_toml_managed_block(&existing)?;
+    let mut section = String::new();
+    for line in base.lines() {
+        let clean = line
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .replace([' ', '"', '\'', '\t'], "");
+        if clean.starts_with('[') {
+            section = clean.trim_matches(['[', ']']).to_owned();
+        }
+        let key = clean.split('=').next().unwrap_or_default();
+        // TOML basic strings allow unicode escapes in keys. Do not append a
+        // table if the current key cannot be classified without decoding it.
+        if key.contains('\\')
+            || section.contains('\\')
+            || section == "mcp_servers.agentgenome"
+            || section.starts_with("mcp_servers.agentgenome.")
+            || key == "mcp_servers.agentgenome"
+            || key.starts_with("mcp_servers.agentgenome.")
+            || key == "mcp_servers"
+            || (section == "mcp_servers"
+                && (key == "agentgenome" || key.starts_with("agentgenome.")))
+        {
+            return Err(Error::invalid(
+                "unmanaged MCP definition conflicts with agentgenome",
+            ));
+        }
+    }
     if !base.is_empty() && !base.ends_with("\n\n") {
         base.push('\n');
     }
@@ -306,7 +424,7 @@ fn upsert_codex_toml(toml_path: &Path, exe: &Path, explicit_data_dir: Option<&Pa
         "{TOML_BEGIN}\n[mcp_servers.agentgenome]\ncommand = {cmd_escaped}\nargs = {args_escaped}\n{TOML_END}\n"
     );
     base.push_str(&block);
-    fs::write(toml_path, base)?;
+    replace_config(toml_path, &existing, base)?;
     Ok(())
 }
 
@@ -314,9 +432,12 @@ fn remove_codex_toml(toml_path: &Path) -> Result<()> {
     if !toml_path.exists() {
         return Ok(());
     }
-    let existing = fs::read_to_string(toml_path)?;
-    let cleaned = strip_toml_managed_block(&existing);
-    fs::write(toml_path, cleaned)?;
+    let (_guard, existing) = config_snapshot(toml_path)?;
+    if !existing.contains(TOML_BEGIN) {
+        return Ok(());
+    }
+    let cleaned = strip_toml_managed_block(&existing)?;
+    replace_config(toml_path, &existing, cleaned)?;
     Ok(())
 }
 
@@ -463,6 +584,7 @@ pub fn run_install_cmd(
         let prof = RuntimeProfile {
             backend: primary.as_str().to_owned(),
             model: None,
+            reasoning_effort: None,
         };
         let saved = prof.save(&ag_home, explicit_single)?;
         println!(
