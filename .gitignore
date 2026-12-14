@@ -28,6 +28,7 @@ __pycache__/
 .refactor/
 .refactor-channel/
 .fixed-channel/
+.coder-channel/
 .codex-test/
 .review/
 .agent-feedback/

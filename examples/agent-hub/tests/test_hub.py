@@ -19,7 +19,6 @@ class TestHub(unittest.TestCase):
         self.home = self.root / "private"
         store = self.home / ".agents"
         (store / "agents").mkdir(parents=True)
-        (store / "lib").symlink_to(Path.home() / ".agents/lib")
         for i in range(27):
             (store / f"agents/demo{i}.md").write_text("---\nname: demo\ndescription: 测试\n---\nhello")
         self.src = self.root / "catalog"

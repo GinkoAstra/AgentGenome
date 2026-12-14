@@ -29,18 +29,18 @@ flowchart TD
 rust/src/
 ├── main.rs / lib.rs
 ├── core/                      # L0 Center: Control plane & data plane (out-degree = 0)
-│   ├── protocol/              # Domain entities (Spec/Status), 6 primitives, Compiler, CRI & Storage Port traits
-│   ├── api/                   # Authoritative state machine (RBAC, single-column CAS, idempotency, Watch stream; zero raw SQL)
-│   ├── tools/                 # AgentToolGateway (primitive auth, QueryMemory/PutMemory, Fork/Diff/Merge/Mention/Expand)
-│   ├── scheduler/             # Pure logical orchestrator (Watch stream -> DAG advancement, quota & routing -> Spec/Stage transitions)
-│   ├── controller/            # Local Kubelet (Watch stream + 200ms tick -> Pod Git Worktrees, sandbox & verifier gates, CRI -> Status)
+│   ├── protocol/              # Domain entities (Spec/Status), Layer/AgentImage, Compiler, CRI & Storage Port traits
+│   ├── api/                   # Authoritative state machine (RBAC, single-column CAS, Teacher channel/brief, Watch stream)
+│   ├── tools/                 # AgentToolGateway (primitive auth, Memory/Artifact, Fork/Diff/Merge/Mention/Expand/InvokeSop)
+│   ├── scheduler/             # Pluggable logical orchestrator (graph_engine, mesh_policy, placement, plugin, intents)
+│   ├── controller/            # Local Kubelet (Watch stream + tick -> Pod Git Worktrees, volumes, sandbox & verifier gates, agentd sync)
 │   ├── server/                # Axum loopback HTTP/JSON server & async Scheduler/Controller loop host
 │   └── client/                # Official typed HTTP client SDK (CoreClient)
 ├── database/                  # L1 Satellite: SQLite WAL pool, CAS repositories, content-addressed FsArtifactStore
-├── adapter/                   # L1 Satellite: SharedAgentRuntime + AgentEvent IR + thin drivers (Pi, Codex/Qoder/Claude CLI, Program)
-├── trace/                     # L1 Satellite: Read-only 3-layer projection, DAG bottleneck/tracer stats & /trace/live Web UI
+├── adapter/                   # L1 Satellite: Unix-socket agentd container supervisor (TurnBased/LongRunning) + AgentEvent IR + vendor drivers
+├── trace/                     # L1 Satellite: Read-only 3-layer projection, ControlBrief cards, DAG stats & /trace/live Web UI
 ├── teacher/                   # L1 Satellite: Teacher workspace preparation & remote health probe
-└── cli/                       # L2 Shell: Dependency injection in bootstrap.rs + CLI subcommand router
+└── cli/                       # L2 Shell: Dependency injection in bootstrap.rs, daemon/volume/agentd management & MCP stdio bridge
 ```
 
 ---

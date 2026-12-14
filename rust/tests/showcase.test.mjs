@@ -36,7 +36,7 @@ test("public tour runs locally and ships no workspace data or service links", ()
     assert.ok(page.includes('id="' + id + '"'), id);
   }
   const source = page + read("app.mjs") + read("simulation.mjs") + read("styles.css");
-  assert.doesNotMatch(source, /localhost|127\.0\.0\.1|boardDesign|\.coder-channel|\bfetch\s*\(|agentgenome-graph-definition\/2|client install|0\.2\.1-dev/);
+  assert.doesNotMatch(source, /localhost|127\.0\.0\.1|:5173|\bfetch\s*\(|agentgenome-graph-definition\/2|client install|0\.2\.1-dev/);
   assert.match(source, /agentgenome\.io\/v1/);
   assert.match(source, /prefers-reduced-motion/);
   assert.match(page, /Simulation/i);

@@ -13,7 +13,7 @@ from hub import fingerprint, segment
 
 def snapshot(home, dest):
     source = home / ".agents"
-    sys.path.insert(0, str(source / "lib"))
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "layers/hub-toolkit"))
     from store import Paths, list_agents, parse_frontmatter
     if dest.exists() or dest.resolve().is_relative_to(source.resolve()):
         raise ValueError("choose a fresh snapshot directory outside the source")

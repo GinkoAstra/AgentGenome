@@ -4,7 +4,7 @@ The system group includes agent-hub and create-sop. This single-host Script serv
 
 ## Deploy on a private machine
 
-The release must match the five hub-toolkit v1 files in the local agent-manager library. The CLI checks their hashes at compilation and attaches the content-addressed Layer. The toolkit uses PyYAML to maintain its isolated registry. Review the source library before preparing a snapshot. Only include capabilities suitable for disclosure to local SOPs.
+The release embeds the five pinned `hub-toolkit` v1 files under `layers/hub-toolkit/`. The CLI checks their hashes at compilation and attaches the content-addressed Layer. The toolkit uses PyYAML to maintain its isolated registry. Review the source library before preparing a snapshot. Only include capabilities suitable for disclosure to local SOPs.
 
 Run from the repository root. Use a fresh destination outside the source store. The service uses a fixed IPv4 loopback listener on 18732. Stop a previous deployment before replacing a snapshot.
 

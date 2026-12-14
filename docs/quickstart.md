@@ -26,7 +26,7 @@ What the installer configures once:
 2. Unpacks the built-in [`create-sop`](../examples/create-sop/genome.yaml) package into `~/.agentgenome/packages/create-sop` and saves your host `RuntimeProfile` (`~/.agentgenome/runtime.json`).
 3. Non-destructively registers `/agentgenome` and its MCP bridge into your detected AI CLIs (`~/.claude`, `~/.codex`, `~/.qoder`, `~/.pi/agent`).
 
-*(To bind a specific default CLI explicitly: `curl -fsSL https://raw.githubusercontent.com/GinkoAstra/AgentGenome/main/install.sh | sh -s -- --client claude`, `codex`, `qoder`, or `pi`.)*
+*(To bind a specific default CLI explicitly: `curl -fsSL https://raw.githubusercontent.com/GinkoAstra/AgentGenome/main/install.sh | sh -s -- --client claude`, `codex`, `qoder`, or `pi`; for MCP-only hosts such as Antigravity or Gemini CLI, run `agentgenome install --client agy --mcp-only`.)*
 
 ---
 

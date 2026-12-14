@@ -112,8 +112,9 @@ agentgenome export <RUN_ID> --out ./dist                       # export verified
 To bind a specific default host CLI during installation or build from source with stable Rust:
 
 ```bash
-# Bind a specific CLI explicitly (claude | codex | qoder | pi):
+# Bind a specific CLI explicitly (claude | codex | qoder | pi), or MCP-only for agy | gemini:
 curl -fsSL https://raw.githubusercontent.com/GinkoAstra/AgentGenome/main/install.sh | sh -s -- --client claude
+agentgenome install --client agy --mcp-only
 
 # Or build from source:
 cargo build --release --locked --manifest-path rust/Cargo.toml
@@ -133,7 +134,7 @@ Instead of hand-writing YAML from scratch, AgentGenome ships with **[`examples/c
 2. **Synthesize a Minimal, Safe Graph** — Works backward from final deliverables to derive only necessary stages, placing read-only audits or `⏸ Human Gates` ahead of external side effects.
 3. **Adversarial Self-Test (`mutation_score == 1.0`)** — Tests every generated `spec/verify_*.py` gate against both passing and rule-violating fixtures before registering the package.
 
-Explore the full structure in **[`examples/README.md`](examples/README.md)**.
+Explore the full structure and included examples — including the **[`hello-rocm` editable PowerPoint SOP pair](examples/hello-rocm-ppt/README.md)** and local **[`agent-hub`](examples/agent-hub/README.md)** service — in **[`examples/README.md`](examples/README.md)**.
 
 ---
 

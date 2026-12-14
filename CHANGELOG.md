@@ -2,6 +2,20 @@
 
 Notable changes to AgentGenome are documented in this file.
 
+## v0.4.0 - 2026-12-14
+
+### Added
+
+- **Layered v2 Container Runtime (`adapter/agentd`) & Daemon Workflows:** Introduced local Unix-socket `agentd` supervisor managing `TurnBased` and `LongRunning` containers, content-addressed `Layer` / `AgentImage` assembly, named read-only/read-write host volume bindings (`agentgenome volume bind`), fixed loopback listener ownership verification, `daemon apply/stop`, and child SOP invocation (`invoke_sop`).
+- **Unified Teacher MCP Channel (`ag_channel` & Compact `/brief`):** Added bounded `ControlBrief` summaries (`GET /v1/runs/{id}/brief`, `<= 2 KB` with native `Usage`), unified `POST /v1/runs/{id}/channel` (`ag_channel` for turn-based `Run` messaging, CAS subtree gate approval, and authenticated loopback `Daemon` service RPC), lossless single-line JSON `content[0].text` parity for MCP hosts, and `--client agy|gemini --mcp-only` installation.
+- **`create-sop` v0.8.0 & New Examples (`hello-rocm-ppt`, `agent-hub`):** Upgraded built-in `create-sop` to two-stage clarify/build authoring with deterministic script embedding and synthetic pass/fail verifier replay (`examples/test_create_sop.py`), added the [`examples/hello-rocm-ppt`](examples/hello-rocm-ppt/README.md) editable PowerPoint SOP pair (`content-brief` + `dashi-ppt-v2`), and included the self-contained local capability service [`examples/agent-hub`](examples/agent-hub/README.md) (`v0.1.0`).
+
+### Fixed
+
+- **Process Identity, Cancellation & Blocking Isolation:** Verified daemon/agentd binary and PID identity across restarts, isolated blocking Git/SQLite/process work from async HTTP loops, hardened `ControlBrief` SVG/UI projection in `/trace/live` and `docs/showcase`, and embedded `hub-toolkit` v1 directly in the repository for reproducible offline compilation.
+
+---
+
 ## v0.3.2 - 2026-12-03
 
 ### Added
