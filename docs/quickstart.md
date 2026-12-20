@@ -40,18 +40,51 @@ Open **Claude Code**, **Codex**, **Qoder**, or **Pi** and enter:
 
 You do **not** need to run `agentgenome serve` or `agentgenome up` yourself — `/agentgenome` automatically connects to your local service (or spawns it detached in the background), discovers all installed SOP packages, and returns your Live Web Trace URL (`http://127.0.0.1:18731/trace/live`).
 
-### Try an Instant `0`-Token Preview Right in Chat
+### First preview: what am I looking at?
 
-Before creating anything, you can immediately inspect the built-in meta-workflow at **0 token cost**:
+`create-sop` builds a reusable workflow. The graph shows how that workflow is
+**created**. To see the difference, imagine asking for a list of old logs.
+The first run produces a workflow package. Running that package on a log
+index produces the list.
+
+Start with this request in chat:
 
 ```text
 > Preview `create-sop` so I can inspect the workflow graph first
 ```
 
-Open the returned `http://127.0.0.1:18731/trace/live?run=<DRAFT_RUN_ID>` link in your browser to explore:
+Open the returned link. **`not_applied` means the preview is ready.** No
+worker has started. Select a stage to see what it must produce. Return to
+your AI CLI chat to start a run or approve a gate.
+
+**Using Codex?** The bundled [manifest](../examples/create-sop/genome.yaml)
+pins Qoder and `dfmodel`. Installing the Codex integration connects your chat
+to AgentGenome, but `--backend codex` on that package will fail the exact-model
+check. To try a separate Codex draft, paste this into your chat:
+
+```text
+Copy the installed create-sop package to a new local directory named
+create-sop-codex. In the copy only, set metadata.name to create-sop-codex
+and remove the entire spec.runtime block. Compile that directory with
+--backend codex, then draft it with the same backend. Share the preview
+link and stop before applying the draft.
+```
+
+Check for `backend=codex` in the compile output. For a first run with the
+[current repository sample](../examples/create-sop/tests/sample-requirement/),
+use `raw_requirement.md` as `raw_requirement` and `existing_materials.json`
+as `existing_materials`. Applying the draft starts model work. Review the
+proposed inputs and rules before approving the build. The generated workflow
+should select only `build-01.gz` (1,024 bytes) from the sample log index.
+
+<details>
+<summary>Explore the three areas of the preview</summary>
+
 - **`① WORKFLOW DAG`:** Toggle **LR (Forward)** / **BT (Backward)** views, check bottleneck badges (`★`), and verify `⏸` human gates sit ahead of side effects.
 - **`② HIERARCHY`:** Inspect isolated Pod Git branches (`main` vs `feat-*`) and conserved token/call/time quotas.
 - **`③ INSPECTOR`:** Read exact container instructions, `spec/verify_*.py` check scripts, and (during/after runs) frozen per-turn prompts and MCP tool audit logs.
+
+</details>
 
 ---
 
