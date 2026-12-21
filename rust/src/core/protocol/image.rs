@@ -143,6 +143,17 @@ impl AgentImage {
                 sandbox_path(&io.path)?;
                 if let Some(schema) = &io.schema {
                     sandbox_path(schema)?;
+                    // schema 按裸路径解析，不能同时指向多个挂载层。
+                    if self
+                        .layers
+                        .iter()
+                        .filter_map(|id| layers.get(id))
+                        .filter(|layer| layer.resources.contains_key(schema))
+                        .count()
+                        > 1
+                    {
+                        return Err(Error::invalid(format!("ambiguous IO schema: {schema}")));
+                    }
                 }
                 if (is_output && overlaps(&io.path, ".genome/layers"))
                     || (io.path == "$stdout" && !is_output)
@@ -197,7 +208,6 @@ impl AgentImage {
             }
         }
         let perms = &worker.permissions;
-        let mut paths: Vec<&str> = Vec::new();
         let mut names = BTreeSet::new();
         for id in &self.layers {
             let layer = layers
@@ -226,6 +236,7 @@ impl AgentImage {
                 )));
             }
             layer.entry.validate()?;
+            let mut paths: Vec<&str> = Vec::new();
             for (path, art) in &layer.resources {
                 sandbox_path(path)?;
                 art.validate()?;

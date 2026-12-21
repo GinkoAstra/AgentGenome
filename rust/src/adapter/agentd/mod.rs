@@ -66,7 +66,7 @@ pub(crate) fn one_shot(
     rt: &dyn AgentdRuntime,
     id: &str,
     parent: &str,
-    path: &Path,
+    command: Vec<String>,
     workspace: &Path,
     timeout: u64,
 ) -> Result<Option<String>> {
@@ -84,13 +84,7 @@ pub(crate) fn one_shot(
         inputs: vec![],
         outputs: vec![],
         layers: vec![],
-        entry: EntrySpec::Script {
-            command: vec![
-                "python3".into(),
-                path.display().to_string(),
-                workspace.display().to_string(),
-            ],
-        },
+        entry: EntrySpec::Script { command },
     };
     image.digest = image.content_digest()?;
     let cid = format!("check-{id}");

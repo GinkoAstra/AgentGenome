@@ -585,6 +585,85 @@ print('{}')"#,LifecycleMode::OneShot);
     Ok(())
 }
 
+fn compile_skill(
+    meta: serde_json::Value,
+) -> agentgenome::Result<agentgenome::core::protocol::compiler::CompiledPackage> {
+    use agentgenome::cli::packages::compile_with_profile;
+    let pkg = tempfile::tempdir()?;
+    let dir = pkg.path();
+    let skill = dir.join("layers/skill");
+    fs::create_dir_all(skill.join("references"))?;
+    fs::write(skill.join("layer.json"), meta.to_string())?;
+    fs::write(skill.join("references/a&b.md"), "full rubric")?;
+    fs::write(skill.join("INDEX.md"), "Read <a & b> on demand.\n")?;
+    fs::create_dir_all(dir.join("layers/A/scripts"))?;
+    for (name, extra) in [("A", "scripts/a.py"), ("B", "references/b.md")] {
+        let root = dir.join("layers").join(name);
+        fs::create_dir_all(root.join("references"))?;
+        fs::write(
+            root.join("layer.json"),
+            json!({"entry":"INDEX.md","description":format!("Review {name}")}).to_string(),
+        )?;
+        fs::write(
+            root.join("INDEX.md"),
+            format!("INDEX_{name}\nRead references/rules.md"),
+        )?;
+        fs::write(root.join("references/rules.md"), format!("RULE_{name}"))?;
+        fs::write(root.join(extra), format!("# {name}"))?;
+    }
+    fs::create_dir(dir.join("tests"))?;
+    fs::write(dir.join("tests/smoke"), "review")?;
+    fs::write(
+        dir.join("review.md"),
+        "---\nname: sample\nrole: reviewer\n---\na < b",
+    )?;
+    fs::write(
+        dir.join("genome.yaml"),
+        r#"apiVersion: agentgenome.io/v1
+kind: Genome
+metadata: {name: review}
+spec:
+  runtime: {backend: claude, model: test}
+  layers: [{name: skill, version: "1"}, {name: A, version: "1"}, {name: B, version: "1"}]
+  nodes:
+    - id: review
+      workers:
+        - id: inspect
+          goal: Review changes
+          quota: {maxDepth: 1}
+          permissions: {allowedTools: [mention]}
+          agents:
+            - {name: sample, ref: review.md, index: tools/clean, tags: [test]}
+"#,
+    )?;
+    compile_with_profile(dir, None, None, &Default::default())
+}
+
+#[test]
+fn layer_entry_and_required_tools() -> Test {
+    let pkg = compile_skill(json!({"entry":"INDEX.md","required_tools":["mention"]}))?;
+    let layer = &pkg.graph.layers[&pkg.graph.images[0].image.layers[0]];
+    assert_eq!(layer.entry, layer.resources["INDEX.md"]);
+    assert!(layer.required_tools.contains("mention"));
+    let denied =
+        compile_skill(json!({"entry":"INDEX.md","required_tools":["query_memory"]})).unwrap_err();
+    assert!(
+        denied
+            .to_string()
+            .contains("layer skill exceeds worker permissions")
+    );
+    for inline in ["layer prompt", "../review.md", "missing.md", ""] {
+        let pkg = compile_skill(json!({"entry":inline}))?;
+        let layer = &pkg.graph.layers[&pkg.graph.images[0].image.layers[0]];
+        assert!(
+            pkg.blobs
+                .iter()
+                .any(|(art, bytes)| art == &layer.entry && bytes == inline.as_bytes())
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn llm_context_and_real_resume_argument() -> Test {
     use std::os::unix::fs::PermissionsExt;
@@ -594,9 +673,29 @@ fn llm_context_and_real_resume_argument() -> Test {
         &driver,
         r#"#!/usr/bin/python3
 import os,sys,json,xml.etree.ElementTree as xml
-doc=xml.fromstring(sys.stdin.read())
+from pathlib import Path
+prompt=sys.stdin.read()
+doc=xml.fromstring(prompt)
 assert doc.tag=="agent_context"
-assert doc.findtext('entry')=="a < b" and doc.findtext('layer')=="layer prompt"
+assert doc.findtext('entry')=="a < b"
+layer=doc.find('layer')
+assert layer.attrib==dict(name='skill',root='.genome/layers/skill',
+    description="""Review "A" & 'B' <rules>\nline\tcolumn\rend""",
+    files='INDEX.md,references/a&b.md'), layer.attrib
+assert 'Review &quot;A&quot; &amp; &apos;B&apos; &lt;rules&gt;' in prompt
+root=Path(layer.attrib['root'])
+assert layer.text==(root/'INDEX.md').read_text()=="Read <a & b> on demand.\n"
+assert (root/'references/a&b.md').read_text()=="full rubric" and "full rubric" not in prompt
+assert len(doc.findall('layer'))==3
+for name,files in [('A','INDEX.md,references/rules.md,scripts/a.py'),
+                   ('B','INDEX.md,references/b.md,references/rules.md')]:
+    card=doc.find(f"layer[@name='{name}']")
+    assert card.attrib==dict(name=name,root=f'.genome/layers/{name}',
+        description=f'Review {name}',files=files), card.attrib
+    root=Path(card.attrib['root'])
+    assert card.text==(root/'INDEX.md').read_text()==f"INDEX_{name}\nRead references/rules.md"
+    assert f'RULE_{name}' not in prompt
+    assert (root/'references/rules.md').read_text()==f'RULE_{name}'
 assert json.loads(doc.findtext('io_contract'))['outputs']==[]
 if json.loads(doc.findtext('input'))['seq']==2:
     assert sys.argv[sys.argv.index('--resume')+1]=='continuous'
@@ -605,18 +704,15 @@ print(json.dumps(dict(type='init',session_id='continuous')))
     )?;
     fs::set_permissions(driver, fs::Permissions::from_mode(0o700))?;
     let store = FsArtifactStore::new(s.root.path().join("artifacts"))?;
-    let entry = store.put(b"layer prompt", "text/plain")?;
-    let digest = s.client.put_layer(Layer {
-        digest: entry.sha256.clone(),
-        entry,
-        name: "skill".into(),
-        version: "1".into(),
-        description: "".into(),
-        resources: Default::default(),
-        tags: vec![],
-        required_tools: Default::default(),
-        requires_shell: false,
-    })?;
+    let pkg = compile_skill(json!({
+        "entry": "INDEX.md", "description": "Review \"A\" & 'B' <rules>\nline\tcolumn\rend"
+    }))?;
+    for (art, bytes) in pkg.blobs {
+        store.put(&bytes, &art.media_type)?;
+    }
+    for layer in pkg.graph.layers.into_values() {
+        s.client.put_layer(layer)?;
+    }
     let mut req = s.request(
         "unused",
         LifecycleMode::LongRunning {
@@ -624,20 +720,7 @@ print(json.dumps(dict(type='init',session_id='continuous')))
             restart_backoff_secs: 1,
         },
     );
-    let mut im = s.client.query_images(&Default::default())?.remove(0);
-    im.outputs.clear();
-    im.layers.push(digest);
-    im.entry = EntrySpec::Llm {
-        instructions: store.put(b"a < b", "text/plain")?,
-        runtime: Some(RuntimeSpec {
-            backend: "claude".into(),
-            model: Some("test".into()),
-            reasoning_effort: None,
-            require_exact_model: false,
-        }),
-    };
-    im.digest = im.content_digest()?;
-    req.image = s.client.put_image(im)?;
+    req.image = s.client.put_image(pkg.graph.images[0].image.clone())?;
     req.control
         .env
         .insert("PATH".into(), s.root.path().display().to_string());

@@ -11,48 +11,18 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from itertools import chain
 from pathlib import Path
-
-_P_USERS = "/" + "Users/[A-Za-z0-9._-]+"
-_P_HOME = "/" + "home/[A-Za-z0-9._-]+"
-_P_ROOT = "/" + "root/"
-_P_QODER = "/" + "Qoder/"
-HOST_PATH_RE = re.compile(
-    rf"({_P_USERS}|{_P_HOME}|{_P_ROOT}|{_P_QODER}|C:\\Users\\|Path\.home\s*\(|expanduser\s*\()"
-)
-
 
 def fail(msg: str) -> None:
     print(f"package_archive check failed: {msg}", file=sys.stderr)
     raise SystemExit(1)
 
 
-def extract_script_basenames(mat_path: Path) -> list[str]:
-    if not mat_path.is_file():
-        return []
-    try:
-        data = json.loads(mat_path.read_text(encoding="utf-8", errors="replace"))
-    except json.JSONDecodeError:
-        return []
-    names: list[str] = []
-    if isinstance(data, dict) and isinstance(data.get("deterministic_scripts"), list):
-        for item in data["deterministic_scripts"]:
-            if isinstance(item, str) and item.strip():
-                names.append(Path(item.strip()).name)
-            elif isinstance(item, dict):
-                val = item.get("path") or item.get("name") or item.get("script")
-                if isinstance(val, str) and val.strip():
-                    names.append(Path(val.strip()).name)
-    return sorted(set(n for n in names if n))
-
-
-def split_body_lines(md_text: str) -> int:
-    body = md_text
-    if md_text.startswith("---\n"):
-        end = md_text.find("\n---\n", 4)
-        if end != -1:
-            body = md_text[end + 5 :]
-    return sum(1 for ln in body.splitlines() if ln.strip())
+def material_key(source, sources):
+    # 同名源文件需用项目内相对路径区分。唯一文件仍可用短名。
+    base = Path(source).name
+    return source if sum(Path(p).name == base for p in sources) > 1 else base
 
 
 def safe_extract_tar(tar_path: Path, dst: Path) -> None:
@@ -101,105 +71,167 @@ def compile_package(pkg: Path) -> dict:
     return summary
 
 
-def check_case(script: Path, sample: Path, case: str) -> None:
-    # Recreate the external verifier layout. This is workspace isolation, not an OS sandbox.
-    with tempfile.TemporaryDirectory(prefix="ag-case-") as tmp:
-        check = Path(tmp) / "check.py"
-        shutil.copyfile(script, check)
-        work = Path(tmp) / "work"
-        if case == "empty":
-            work.mkdir()
-        else:
-            shutil.copytree(sample, work)
+def build_package(pkg: Path) -> None:
+    binary = os.environ.get("AGENTGENOME_BIN") or shutil.which("agentgenome")
+    if not binary:
+        fail("compiler unavailable")
+    with tempfile.TemporaryDirectory(prefix="ag-build-") as home:
         proc = subprocess.run(
-            [sys.executable, "-I", "-B", str(check), str(work)], cwd=work,
-            env={"HOME": tmp, "PATH": os.defpath}, stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=15,
+            [str(Path(binary).resolve()), "build", str(pkg), "--data-dir", home],
+            cwd=home, env={"HOME": home, "PATH": os.defpath},
+            capture_output=True, text=True, timeout=120,
         )
-    if (proc.returncode == 0) != (case == "pass") or proc.returncode < 0 or "Traceback (most recent call last)" in proc.stderr:
-        detail = (proc.stderr or proc.stdout).strip()[:500]
-        fail(f"{script.name} failed {case} test (exit {proc.returncode}): {detail}")
+    if proc.returncode:
+        fail(proc.stderr.strip()[:1600] or "package build failed")
 
 
-def validate_format(path: Path, item: dict, case: str) -> None:
-    fmt = item["format"]
-    if fmt == "binary":
-        return
-    try:
-        data = path.read_text(encoding="utf-8")
-        if fmt == "json":
-            json.loads(data, parse_constant=lambda value: fail(f"invalid JSON constant {value}"))
-        elif fmt == "csv":
-            lines = data.splitlines()
-            if not lines or not lines[0].strip() or any(row.count(",") != lines[0].count(",") for row in lines):
-                raise ValueError("invalid row width")
-    except ValueError:
-        fail(f"{case} sample has invalid {fmt.upper()} in {item['path']}")
+def missing_keys(obj):
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            yield {k: v for k, v in obj.items() if k != key}
+            for nested in missing_keys(value):
+                yield {**obj, key: nested}
+    elif isinstance(obj, list):
+        for i, value in enumerate(obj):
+            for nested in missing_keys(value):
+                yield obj[:i] + [nested] + obj[i + 1:]
 
 
-def stage_node(agents: list, passing: Path, broken: Path, root: Path) -> None:
-    """Only declared files are visible to this node, with immutable inputs across cases."""
-    changed = False
-    for agent in agents:
-        for field in ("inputs", "outputs"):
-            for item in agent[field]:
-                path = item["path"]
-                if path == "$stdout" or "*" in path:
-                    continue
-                rel = Path(path)
-                if rel.is_absolute() or ".." in rel.parts:
-                    fail(f"invalid {field} path: {path}")
-                a, b = passing / rel, broken / rel
-                if not item["required"] and not a.exists() and not b.exists():
-                    continue
-                if not a.is_file() or not b.is_file():
-                    fail(f"pass and fail samples both need {path}")
-                if field == "inputs":
-                    if a.read_bytes() != b.read_bytes():
-                        fail(f"pass and fail samples need identical inputs: {path}")
-                else:
-                    if not b.stat().st_size:
-                        fail(f"fail sample needs a nonempty incorrect output: {path}")
-                    changed |= a.read_bytes() != b.read_bytes()
-                for case, src in (("pass", a), ("fail", b)):
-                    validate_format(src, item, case)
-                    dest = root / case / rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(src, dest)
-                zero = root / "zero" / rel
-                zero.parent.mkdir(parents=True, exist_ok=True)
-                if field == "outputs":
-                    zero.write_bytes(b"")
-                else:
-                    shutil.copyfile(a, zero)
-    if not changed:
-        fail("provide a different, well-formed nonempty output for each failing node")
+def layout_lines(text):
+    # 表头和列数固定，连续的数据行归为一个可重复槽位。
+    rows = [line.strip() for line in text.splitlines()]
+    header = None
+    for index, row in enumerate(rows):
+        if "|" not in row:
+            header = None
+        if re.match(r"^#{1,6}\s+", row):
+            yield index, ("heading", row)
+        elif "|" in row:
+            inner = row.removeprefix("|").removesuffix("|")
+            cells = tuple(c.strip() for c in re.split(r"(?<!\\)\|", inner))
+            if header is not None and index == header + 1:
+                yield index, ("separator", len(cells))
+            elif header is None and index + 1 < len(rows) and "|" in rows[index + 1] and re.fullmatch(r"[-:| \t]+", rows[index + 1]):
+                header = index
+                yield index, ("header", cells)
+            else:
+                yield index, ("data", len(cells))
+        elif re.search(r"[┌┐│└┘├┤┬┴┼◇]|[━─]{3}", row):
+            yield index, ("box", re.sub(r"[━─]+", "─", re.sub(r"[^┌┐│└┘├┤┬┴┼◇━─]", "", row)))
 
 
-def check_bindings(pkg: Path, summary: dict, passing: Path, broken: Path) -> None:
-    for sample in (passing, broken):
-        if not sample.is_dir() or sample.is_symlink() or any(p.is_symlink() for p in sample.rglob("*")):
-            fail(f"expected a sample workspace without links: {sample.name}")
-    bound = {node["verifier"] for node in summary["nodes"]}
-    actual = {p.relative_to(pkg).as_posix() for p in (pkg / "spec").rglob("*.py")}
-    if bound != actual:
-        fail(f"resolve missing or unused spec files: {sorted(bound ^ actual)}")
-    for node in summary["nodes"]:
-        name, rel = node["id"], node["verifier"]
-        if Path(name).name != name or name in {"", ".", ".."}:
-            fail(f"invalid sample node name {name}")
-        script = pkg / rel
-        code = script.read_text(encoding="utf-8")
-        if ".genome/" in code or ".genome\\" in code:
-            fail(f"{rel} must be self-contained")
-        agents = [a for a in summary["agents"] if a["node"] == name]
-        separate = (passing / name / "out").is_dir() or (broken / name / "out").is_dir()
-        with tempfile.TemporaryDirectory(prefix="ag-node-") as td:
-            root = Path(td)
-            stage_node(agents, passing / name if separate else passing,
-                       broken / name if separate else broken, root)
-            for case in ("pass", "fail", "empty", "zero"):
-                check_case(script, root / case, case)
+def skeleton(layout):
+    previous = -2
+    result = []
+    for index, item in layout:
+        if not (item[0] == "data" and previous + 1 == index and result[-1] == item):
+            result.append(item)
+        previous = index
+    return result
+
+
+def damaged_samples(text: str, fmt: str, template: str):
+    if fmt == "json":
+        obj = json.loads(text)
+        if not isinstance(obj, (dict, list)) or not obj:
+            fail("golden JSON needs a non-empty object or array")
+        def shape(v):
+            if isinstance(v, dict):
+                return {k: shape(x) for k, x in v.items()}
+            if isinstance(v, list):
+                items = [shape(x) for x in v]
+                return items[:1] if items and all(x == items[0] for x in items) else items
+            return None
+        if shape(json.loads(template)) != shape(obj):
+            fail("golden JSON template keys differ")
+        for broken in missing_keys(obj):
+            yield json.dumps(broken, ensure_ascii=False)
+    else:
+        layout = list(layout_lines(text))
+        if not layout or skeleton(layout) != skeleton(layout_lines(template)):
+            fail("golden Markdown template layout differs")
+        lines = text.splitlines(keepends=True)
+        for i, item in layout:
+            if item[0] == "data":
+                # 行数可以变化，破坏数据行不能用作拒绝合法变长表的依据。
+                continue
+            yield "".join(lines[:i] + ["missing structure\n"] + lines[i + 1:])
+
+
+def output_binding(summary, node, key):
+    pairs = [(a, out) for a in summary["agents"] if a["node"] == node for out in a["outputs"]]
+    matches = [(a, o) for a, o in pairs if o["key"] == key]
+    if not matches:
+        # frontmatter 路径在编译后使用 out_0 等本地键。
+        matches = [(a, o) for a, o in pairs if a["kind"] == "llm"
+                   and (o["path"] in (f"out/{key}.md", f"out/{key}.json") or len(pairs) == 1)]
+    if len({(o["path"], o["format"]) for _, o in matches}) != 1:
+        fail(f"declare an unambiguous output path for {key}")
+    return matches
+
+
+def check_samples(pkg, summary, node, path, text, variants):
+    # 与 G2 一样只物化目标节点声明的输入和输出，按原文、单项篡改分别运行裁判。
+    samples = pkg / "tests/smoke"
+    separate = any((samples / case / node / "out").is_dir() for case in ("pass", "fail"))
+    positive = samples / "pass" / (node if separate else "")
+    if (positive / path).read_bytes() != text.encode("utf-8"):
+        fail(f"pass sample must match golden output {path}")
+    declared = {f"out/{o['key']}" if o["path"] == "$stdout" else o["path"]
+                for a in summary["agents"] if a["node"] == node for o in a["inputs"] + a["outputs"]}
+    source = pkg / next(n["verifier"] for n in summary["nodes"] if n["id"] == node)
+    with tempfile.TemporaryDirectory(prefix="ag-golden-") as td:
+        verifier = Path(td) / source.name
+        shutil.copyfile(source, verifier)
+        verifier.chmod(0o500)
+        command = [str(verifier)]
+        if not verifier.read_bytes().startswith((b"#!", b"\x7fELF")):
+            if verifier.suffix == ".py":
+                command.insert(0, sys.executable)
+            elif verifier.suffix == ".sh":
+                command.insert(0, "sh")
+        for index, value in enumerate(chain([text], variants)):
+            with tempfile.TemporaryDirectory(dir=td) as tmp:
+                for rel in declared:
+                    if (positive / rel).is_file():
+                        dest = Path(tmp) / rel
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(positive / rel, dest)
+                (Path(tmp) / path).write_text(value)
+                result = subprocess.run([*command, tmp], cwd=tmp, env={"PATH": os.defpath, "HOME": tmp},
+                                        capture_output=True, timeout=15)
+                if not 0 <= result.returncode <= 125 or b"Traceback (most recent call last)" in result.stderr:
+                    fail(f"{source.name} crashed on golden sample {index}")
+                if (result.returncode == 0) != (index == 0):
+                    case = "pass" if index == 0 else "fail"
+                    fail(f"{source.name} failed {case} golden test for {path}")
+
+
+def check_golden(ws: Path, pkg: Path, summary: dict) -> None:
+    source = ws / "inputs/existing_materials"
+    golden = json.loads(source.read_text(encoding="utf-8")).get("golden_outputs", {}) if source.is_file() else {}
+    if not isinstance(golden, dict):
+        fail("golden_outputs must map output keys to original text")
+    for key, text in golden.items():
+        binding = summary["output_bindings"].get(key)
+        if not binding or not isinstance(text, str) or not text.strip():
+            fail(f"missing or invalid golden output: {key}")
+        node = binding["from_node"]
+        matches = output_binding(summary, node, binding["key"])
+        output = matches[0][1]
+        rel, fmt = output["path"], output["format"]
+        if rel == "$stdout":
+            rel = f"out/{binding['key']}"
+        if fmt not in ("markdown", "json"):
+            fail(f"unsupported golden format for {key}")
+        suffix = "json" if fmt == "json" else "md"
+        template = pkg / "mounts/templates" / f"{key}.{suffix}"
+        if template.parent != pkg / "mounts/templates" or not template.is_file():
+            fail(f"missing golden template for {key}")
+        digest = hashlib.sha256(template.read_bytes()).hexdigest()
+        if not any(digest in a["templates"] for a, _ in matches):
+            fail(f"unmounted golden template for {key}")
+        check_samples(pkg, summary, node, rel, text, damaged_samples(text, fmt, template.read_text()))
 
 
 NUMBER = r"[1-9]\d*(?:\.[1-9]\d*)*"
@@ -227,20 +259,55 @@ def check_approvals(ws: Path, summary: dict) -> None:
 
 def check_reuse(ws: Path, pkg: Path, summary: dict) -> None:
     materials = ws / "inputs/existing_materials"
-    expected = extract_script_basenames(materials)
+    data = json.loads(materials.read_text()) if materials.is_file() else {}
+    embedded = {str(Path(k)): v for k, v in data.get("embedded_script_contents", {}).items()}
+    expected = set(embedded)
+    for item in data.get("deterministic_scripts") or []:
+        if isinstance(item, dict):
+            item = item.get("path") or item.get("name") or item.get("script")
+        if isinstance(item, str) and item.strip():
+            expected.add(str(Path(item.strip())))
     if not expected:
         return
-    embedded = json.loads(materials.read_text()).get("embedded_script_contents", {})
-    mounted = {(Path(m["path"]).name, m["sha256"])
-               for agent in summary["agents"] for m in agent["scripts"]}
-    for name in expected:
-        file = pkg / "mounts/scripts" / name
-        if not file.is_file() or (name, hashlib.sha256(file.read_bytes()).hexdigest()) not in mounted:
-            fail(f"{name} must be packaged and referenced by a mounted script command")
-        if isinstance(embedded, dict):
-            for path, text in embedded.items():
-                if Path(path).name == name and isinstance(text, str) and file.read_bytes() != text.encode():
-                    fail(f"{name} differs from the supplied script")
+    lines = (ws / "inputs/decision_brief").read_text().splitlines()
+    approved = {}
+    for i, line in enumerate(lines):
+        if line.replace(" ", "").lstrip("|").startswith("原材料|落点("):
+            for row in lines[i + 2:]:
+                inner = row.strip().removeprefix("|").removesuffix("|")
+                cells = [c.strip().strip("`") for c in re.split(r"(?<!\\)\|", inner)]
+                if len(cells) != 5 or cells[0] in ("数据键", "步骤编号"):
+                    break
+                name = str(Path(cells[0]))
+                if name in approved:
+                    fail(f"duplicate material: {name}")
+                approved[name] = cells
+            break
+    mounted = {(m["path"], m["sha256"], m.get("layer")) for a in summary["agents"] for m in a["scripts"]}
+    verifiers = {n["verifier"] for n in summary["nodes"]}
+    for source in sorted(expected):
+        row = approved.get(source) or approved.get(material_key(source, expected))
+        if not row:
+            fail(f"missing material decision for {source}")
+        name = Path(source).name
+        _, kind, rel, _, reason = row
+        if kind == "排除" and reason not in ("", "无", "-", "待确认"):
+            continue
+        file = pkg / rel
+        is_layer = kind == "Layer" and re.fullmatch(r"layers/[^/]+/(scripts|references)/.+", rel)
+        is_mount = kind == "挂载" and re.fullmatch(r"mounts/(scripts|references)/.+", rel)
+        is_check = kind == "裁判" and rel.startswith("spec/verify_") and rel in verifiers
+        if ".." in Path(rel).parts or not (is_check or ((is_layer or is_mount) and file.name == name)) or not file.is_file():
+            fail(f"{name} missing approved destination {rel}")
+        data = file.read_bytes()
+        if not is_check:
+            runtime = ".genome/" + rel.removeprefix("mounts/")
+            layer = Path(rel).parts[1] if is_layer else None
+            if (runtime, hashlib.sha256(data).hexdigest(), layer) not in mounted:
+                fail(f"{name} must be mounted at {runtime} with its approved origin and content")
+        text = embedded.get(source)
+        if isinstance(text, str) and data != text.encode():
+            fail(f"{source} differs from the supplied script")
 
 
 def main() -> int:
@@ -255,23 +322,11 @@ def main() -> int:
             if len(children) != 1 or not (children[0] / "genome.yaml").is_file():
                 fail("expected genome.yaml at archive root")
             root = children[0]
-        for file in root.rglob("*"):
-            if not file.is_file():
-                continue
-            try:
-                data = file.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                continue
-            rel = file.relative_to(root)
-            if HOST_PATH_RE.search(data):
-                fail(f"non-portable host path in {rel}")
-            if rel.parts[0] == "agents" and file.suffix == ".md" and split_body_lines(data) > 45:
-                fail(f"{rel} must have at most 45 non-empty body lines")
         summary = compile_package(root)
         check_approvals(ws, summary)
         check_reuse(ws, root, summary)
-        samples = root / "tests/smoke"
-        check_bindings(root, summary, samples / "pass", samples / "fail")
+        build_package(root)
+        check_golden(ws, root, summary)
     return 0
 
 

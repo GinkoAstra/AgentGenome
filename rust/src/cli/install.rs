@@ -1,5 +1,5 @@
 //! Multi-host `/agentgenome` installer (`qoder`, `claude`, `codex`, `pi`) and embedded
-//! `create-sop` v0.8.0 package materializer so standalone release binaries work anywhere.
+//! `create-sop` v0.9.0 package materializer so standalone release binaries work anywhere.
 
 use super::daemon::resolve_home;
 use super::packages::RuntimeProfile;
@@ -43,45 +43,35 @@ You are operating the user's local **AgentGenome** workflow control plane across
    - When `Succeeded`, call `ag_export_outputs` to write verified `Run` deliverables into the user's target directory.
 ";
 
-const EMBEDDED_CREATE_SOP: &[(&str, &str)] = &[
-    (
-        "genome.yaml",
-        include_str!("../../../examples/create-sop/genome.yaml"),
-    ),
-    (
-        "agents/clarifier.md",
-        include_str!("../../../examples/create-sop/agents/clarifier.md"),
-    ),
-    (
-        "agents/package-author.md",
-        include_str!("../../../examples/create-sop/agents/package-author.md"),
-    ),
-    (
-        "mounts/reference/minimal-recipe.md",
-        include_str!("../../../examples/create-sop/mounts/reference/minimal-recipe.md"),
-    ),
-    (
-        "mounts/scripts/smoke_package.py",
-        include_str!("../../../examples/create-sop/mounts/scripts/smoke_package.py"),
-    ),
-    (
-        "spec/verify_brief.py",
-        include_str!("../../../examples/create-sop/spec/verify_brief.py"),
-    ),
-    (
-        "spec/verify_package.py",
-        include_str!("../../../examples/create-sop/spec/verify_package.py"),
-    ),
-    (
-        "tests/sample-requirement/existing_materials.json",
-        include_str!(
-            "../../../examples/create-sop/tests/sample-requirement/existing_materials.json"
-        ),
-    ),
-    (
-        "tests/sample-requirement/raw_requirement.md",
-        include_str!("../../../examples/create-sop/tests/sample-requirement/raw_requirement.md"),
-    ),
+macro_rules! builtin_file {
+    ($path:literal) => {
+        (
+            $path,
+            include_bytes!(concat!("../../../examples/create-sop/", $path)),
+        )
+    };
+}
+
+const EMBEDDED_CREATE_SOP: &[(&str, &[u8])] = &[
+    builtin_file!("USAGE.md"),
+    builtin_file!("agents/clarifier.md"),
+    builtin_file!("agents/package-author.md"),
+    builtin_file!("genome.yaml"),
+    builtin_file!("mounts/reference/minimal-recipe.md"),
+    builtin_file!("spec/verify_brief.py"),
+    builtin_file!("spec/verify_package.py"),
+    builtin_file!("tests/sample-requirement/existing_materials.json"),
+    builtin_file!("tests/sample-requirement/raw_requirement.md"),
+    builtin_file!("tests/smoke/fail/inputs/decision_brief"),
+    builtin_file!("tests/smoke/fail/inputs/existing_materials"),
+    builtin_file!("tests/smoke/fail/inputs/raw_requirement"),
+    builtin_file!("tests/smoke/fail/out/decision_brief.md"),
+    builtin_file!("tests/smoke/fail/out/package_archive.tar.gz"),
+    builtin_file!("tests/smoke/pass/inputs/decision_brief"),
+    builtin_file!("tests/smoke/pass/inputs/existing_materials"),
+    builtin_file!("tests/smoke/pass/inputs/raw_requirement"),
+    builtin_file!("tests/smoke/pass/out/decision_brief.md"),
+    builtin_file!("tests/smoke/pass/out/package_archive.tar.gz"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,7 +121,7 @@ pub fn materialize_builtin_packages(ag_home: &Path) -> Result<PathBuf> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let needs_write = match fs::read_to_string(&target) {
+        let needs_write = match fs::read(&target) {
             Ok(existing) => existing != *content,
             Err(_) => true,
         };

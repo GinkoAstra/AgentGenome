@@ -101,6 +101,7 @@ pub fn compile_with_profile_and_effort(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackageSummary {
     pub name: String,
+    pub namespace: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
     pub version: String,
@@ -115,6 +116,7 @@ impl PackageSummary {
     pub fn from_compiled(pkg: &CompiledPackage, pkg_dir: &Path) -> Self {
         Self {
             name: pkg.name.clone(),
+            namespace: pkg.namespace.clone(),
             alias: pkg.graph.alias.clone(),
             version: pkg.version.clone(),
             description: pkg.description.clone(),

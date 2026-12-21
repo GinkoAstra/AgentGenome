@@ -3,6 +3,7 @@
 
 pub mod agent_mcp;
 pub mod bootstrap;
+mod build;
 pub mod daemon;
 pub mod install;
 pub mod mcp;
@@ -53,6 +54,13 @@ pub fn run(argv: &[String]) -> i32 {
         "health" => run_health(&argv[1..]),
         "packages" => run_packages(&argv[1..]),
         "package-install" => run_package_install(&argv[1..]),
+        "build" => match build::run(&argv[1..]) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("build: {e}");
+                1
+            }
+        },
         "compile" => run_compile(&argv[1..]),
         "draft" => run_draft(&argv[1..]),
         "apply" => run_apply(&argv[1..]),
@@ -83,6 +91,7 @@ fn print_usage() {
            agentgenome health [--endpoint URL]\n  \
            agentgenome packages [--data-dir DIR]\n  \
            agentgenome package-install [<DIR_OR_TAR> | --from-run RUN_ID] [--output-key KEY] [--data-dir DIR]\n  \
+           agentgenome build <PKG_DIR> [-o|--out <ARCHIVE.tar.gz>] [--data-dir DIR]\n  \
            agentgenome compile [<PKG_NAME_OR_DIR>] [--json] [--backend B] [--model M] [--reasoning-effort E] [--data-dir DIR]\n  \
            agentgenome draft [<PKG_NAME_OR_DIR>] [--endpoint URL] [--token TOKEN] [--backend B] [--model M] [--reasoning-effort E]\n  \
            agentgenome apply <RUN_ID> [--endpoint URL] [--token TOKEN] [--input KEY=FILE ...]\n  \
@@ -104,7 +113,7 @@ fn positional_first(args: &[String]) -> Option<&str> {
             skip = false;
             continue;
         }
-        if a.starts_with("--") {
+        if a.starts_with("--") || a == "-o" {
             skip = a != "--json";
             continue;
         }
@@ -242,30 +251,38 @@ fn run_compile(args: &[String]) -> i32 {
                 .collect();
             let agents: Vec<_> = pkg.graph.images.iter().map(|bound| {
                 let image = &bound.image;
-                let (kind, scripts) = match &image.entry {
-                    EntrySpec::Llm { .. } => ("llm", Vec::new()),
-                    EntrySpec::Script { command } => {
-                        let targets = pkg.graph.nodes.iter()
-                            .filter(|n| n.name == bound.node)
-                            .flat_map(|n| &n.workers)
-                            .filter(|w| w.local_id == bound.worker)
-                            .flat_map(|w| &w.mounts)
-                            .filter(|(path, _)| command.contains(path))
-                            .map(|(path, artifact)| json!({"path": path, "sha256": artifact.sha256}))
-                            .collect();
-                        ("script", targets)
-                    }
+                let mounts = pkg.graph.nodes.iter().filter(|n| n.name == bound.node)
+                    .flat_map(|n| &n.workers).filter(|w| w.local_id == bound.worker)
+                    .flat_map(|w| &w.mounts).collect::<Vec<_>>();
+                let templates: Vec<_> = mounts.iter()
+                    .filter(|(path, _)| path.starts_with(".genome/templates/"))
+                    .map(|(_, a)| &a.sha256).collect();
+                let kind = match &image.entry {
+                    EntrySpec::Llm { .. } => "llm",
+                    EntrySpec::Script { .. } => "script",
                 };
+                let mut scripts: Vec<_> = mounts.into_iter()
+                    .filter(|(path, _)| !path.starts_with(".genome/templates/"))
+                    .map(|(path, artifact)| json!({"path": path, "sha256": artifact.sha256, "layer": null}))
+                    .collect();
+                for digest in &image.layers {
+                    let layer = &pkg.graph.layers[digest];
+                    for (rel, artifact) in &layer.resources {
+                        let path = format!(".genome/layers/{}/{rel}", layer.name);
+                        scripts.push(json!({"path": path, "sha256": artifact.sha256, "layer": layer.name}));
+                    }
+                }
                 json!({
                     "node": bound.node, "worker": bound.worker,
                     "name": image.name, "index": image.index, "kind": kind,
-                    "scripts": scripts, "inputs": image.inputs, "outputs": image.outputs,
+                    "scripts": scripts,"templates":templates, "inputs": image.inputs, "outputs": image.outputs,
                 })
             }).collect();
             println!(
                 "{}",
                 json!({
                     "name": pkg.name, "version": pkg.version, "nodes": nodes, "agents": agents,
+                    "output_bindings": pkg.graph.output_bindings,
                 })
             );
             0
@@ -625,6 +642,10 @@ fn run_apply(args: &[String]) -> i32 {
                 return 1;
             }
         };
+        if let Err(e) = prepare_apply(&client, &cur, &mut uploaded).await {
+            eprintln!("apply: {e}");
+            return 1;
+        }
         let opt_inputs = if uploaded.is_empty() {
             None
         } else {
@@ -954,5 +975,110 @@ fn run_local(cmd: &str, args: &[String]) -> crate::Result<()> {
         }
     })?;
     println!("{value}");
+    Ok(())
+}
+
+pub(super) async fn prepare_apply(
+    client: &CoreClient,
+    run: &crate::core::protocol::entities::Run,
+    uploaded: &mut BTreeMap<String, crate::core::protocol::model::ArtifactRef>,
+) -> crate::Result<()> {
+    use crate::core::protocol::entities::{InputSource, Node};
+    use sha2::{Digest, Sha256};
+
+    let trace = client.get_run_trace(&run.meta.id).await?;
+    let mut required = BTreeMap::new();
+    let mut formats = BTreeMap::new();
+    for view in trace["nodes"]
+        .as_array()
+        .ok_or_else(|| crate::Error::invalid("missing node bindings"))?
+    {
+        let node: Node = serde_json::from_value(view["node"].clone())
+            .map_err(|e| crate::Error::invalid(e.to_string()))?;
+        for (local, source) in &node.spec.inputs {
+            let InputSource::RunInput(key) = source else {
+                continue;
+            };
+            let name = &node.spec.name;
+            let local_path = format!(
+                "inputs/{}",
+                crate::core::controller::GitNamespaceManager::safe_slug(local)
+            );
+            // 仅入口决定必填性，默认值还要满足待命容器的格式。
+            let mut needed = None;
+            for w in &node.spec.root_workers {
+                for b in run
+                    .spec
+                    .images
+                    .iter()
+                    .filter(|b| b.node == *name && b.worker == w.local_id)
+                {
+                    let entry = build::entry(w, &b.image);
+                    for io in b
+                        .image
+                        .inputs
+                        .iter()
+                        .filter(|i| i.key == *local || i.path == local_path)
+                    {
+                        if entry {
+                            *needed.get_or_insert(false) |= io.required;
+                        }
+                        formats
+                            .entry(key.clone())
+                            .or_insert_with(std::collections::BTreeSet::new)
+                            .insert(io.format.clone());
+                    }
+                }
+            }
+            *required.entry(key.clone()).or_insert(false) |= needed.unwrap_or(true);
+        }
+    }
+    let mut missing = Vec::new();
+    let mut defaults = Vec::new();
+    for key in run.spec.inputs.keys() {
+        required.entry(key.clone()).or_insert(true);
+    }
+    for (key, needed) in required {
+        let Some(current) = uploaded.get(&key).or_else(|| run.spec.inputs.get(&key)) else {
+            missing.push(key);
+            continue;
+        };
+        let placeholder = format!("{:x}", Sha256::digest(format!("draft_placeholder:{key}")));
+        if !needed && current.sha256 == placeholder {
+            defaults.push(key);
+        } else if current.sha256 == placeholder
+            || (!uploaded.contains_key(&key) && client.get_artifact(current).await.is_err())
+        {
+            missing.push(key);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(crate::Error::invalid(format!(
+            "missing required inputs: {}",
+            missing.join(", ")
+        )));
+    }
+    // 优先列出缺失的必填项。CSV 的表头只能由调用方指定。
+    if let Some(key) = defaults
+        .iter()
+        .find(|key| formats.get(*key).is_some_and(|f| f.contains("csv")))
+    {
+        return Err(crate::Error::invalid(format!(
+            "input {key} needs CSV headers"
+        )));
+    }
+    for key in defaults {
+        let empty: &[u8] = if formats.get(&key).is_some_and(|f| f.contains("json")) {
+            b"{}"
+        } else {
+            b""
+        };
+        uploaded.insert(
+            key,
+            client
+                .put_artifact(empty, "application/octet-stream")
+                .await?,
+        );
+    }
     Ok(())
 }

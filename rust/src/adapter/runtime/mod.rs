@@ -789,27 +789,26 @@ impl RuntimeServices for Services {
             .parent()
             .ok_or_else(|| Error::invalid("missing namespace"))?;
         let vpath = task.path;
-        let mut temp = None;
-        let path = if let Some(bytes) = task.source {
-            let mut file = tempfile::NamedTempFile::new_in(pod_dir)?;
-            file.write_all(&bytes)?;
-            let path = file.path().to_owned();
-            temp = Some(file);
-            path
+        let bytes = if let Some(bytes) = task.source {
+            bytes
         } else {
             let root = shared.join(".genome");
-            let path = root.join(vpath);
-            if !path.is_file() || !path.canonicalize()?.starts_with(&root) {
+            let in_pod = root.join(vpath);
+            if !in_pod.is_file() || !in_pod.canonicalize()?.starts_with(&root.canonicalize()?) {
                 return Ok(Some(format!("declared verifier {vpath} not found")));
             }
-            path
+            std::fs::read(&in_pod)?
         };
+        let mut file = tempfile::NamedTempFile::new_in(pod_dir)?;
+        file.write_all(&bytes)?;
+        let temp_path = file.into_temp_path();
+        let cmd = resolve_verifier_command(&temp_path, vpath, shared, &bytes)?;
         let result = if let Some(rt) = runtime {
-            crate::adapter::agentd::one_shot(rt, task.id, task.parent, &path, shared, task.timeout)
+            crate::adapter::agentd::one_shot(rt, task.id, task.parent, cmd, shared, task.timeout)
         } else {
-            run_verifier_with_timeout(&path, shared, pod_dir, vpath, task.timeout)
+            run_verifier_with_timeout(&cmd, shared, pod_dir, vpath, task.timeout)
         };
-        drop(temp);
+        drop(temp_path);
         result.map(|opt| opt.map(|s| clip_verifier_feedback(&s, 4000)))
     }
 }
@@ -878,8 +877,56 @@ fn clip_verifier_feedback(raw: &str, max_chars: usize) -> String {
     )
 }
 
+fn resolve_verifier_command(
+    path: &Path,
+    declared_path: &str,
+    shared: &Path,
+    bytes: &[u8],
+) -> Result<Vec<String>> {
+    let head = &bytes[..bytes.len().min(4)];
+    let has_native_or_shebang = head.starts_with(b"#!")
+        || head.starts_with(b"\x7fELF")
+        || matches!(
+            head,
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+        );
+
+    if has_native_or_shebang {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o500))?;
+        }
+        return Ok(vec![
+            path.display().to_string(),
+            shared.display().to_string(),
+        ]);
+    }
+
+    let ext = Path::new(declared_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let prog = match ext {
+        "sh" => Some("sh"),
+        "py" => Some("python3"),
+        _ => None,
+    };
+    let mut cmd = Vec::with_capacity(3);
+    if let Some(p) = prog {
+        cmd.push(p.to_owned());
+    }
+    cmd.push(path.display().to_string());
+    cmd.push(shared.display().to_string());
+    Ok(cmd)
+}
+
 fn run_verifier_with_timeout(
-    script: &Path,
+    command: &[String],
     shared: &Path,
     pod_dir: &Path,
     vpath: &str,
@@ -889,6 +936,9 @@ fn run_verifier_with_timeout(
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
+    let Some((prog, rest)) = command.split_first() else {
+        return Err(Error::invalid("empty verifier command"));
+    };
     let nonce = new_id("vfy");
     let out_path = pod_dir.join(format!(".{nonce}.stdout"));
     let err_path = pod_dir.join(format!(".{nonce}.stderr"));
@@ -901,9 +951,8 @@ fn run_verifier_with_timeout(
         }
     };
 
-    let mut cmd = Command::new("python3");
-    cmd.arg(script)
-        .arg(shared)
+    let mut cmd = Command::new(prog);
+    cmd.args(rest)
         .current_dir(shared)
         .stdin(Stdio::null())
         .stdout(Stdio::from(out_file))

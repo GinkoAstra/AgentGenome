@@ -28,14 +28,24 @@ pub(super) fn next(s: &RunSnapshot, c: &ClusterView) -> Result<Vec<SpecPatch>> {
             continue;
         }
         let a = s.agents_for(w).find(|a| a.meta.id == *sender);
-        if w.spec.pending_merge.is_some()
-            || a.is_some_and(|a| {
-                matches!(a.status.phase, AgentPhase::Starting | AgentPhase::Active)
-                    || a.spec
+        let live_service_mention = matches!(record.intent, Mention { .. })
+            && a.is_some_and(|a| {
+                a.spec.service_endpoint.is_some()
+                    && a.status.phase == AgentPhase::Active
+                    && a.spec
                         .pending_input
                         .as_ref()
-                        .is_some_and(|input| a.status.delivered_seq < input.seq)
-            })
+                        .is_none_or(|input| a.status.delivered_seq >= input.seq)
+            });
+        if w.spec.pending_merge.is_some()
+            || (!live_service_mention
+                && a.is_some_and(|a| {
+                    matches!(a.status.phase, AgentPhase::Starting | AgentPhase::Active)
+                        || a.spec
+                            .pending_input
+                            .as_ref()
+                            .is_some_and(|input| a.status.delivered_seq < input.seq)
+                }))
         {
             continue;
         }

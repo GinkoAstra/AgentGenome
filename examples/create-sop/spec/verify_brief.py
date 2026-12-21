@@ -19,6 +19,11 @@ RAW_SCHEMA_JARGON = (
     "verifier_ref",
     "allowedMentions",
 )
+TABLE_HEADERS = (
+    ("原材料", "落点(Layer/挂载/裁判/排除)", "包内路径", "挂载对象", "职责与依据"),
+    ("数据键", "来源", "去向", "路径与格式", "窄腰边界(只传什么/禁传什么)"),
+    ("步骤编号", "形态(Script/Agent/Probe+适配/长跑保活)", "准入与门禁", "独立裁判", "退回与阻塞(300轮次/400)"),
+)
 # Node rows accept headings, lists and inline Markdown around the index.
 NUMBER = r"[1-9]\d*(?:\.[1-9]\d*)*"
 NODE = re.compile(
@@ -29,7 +34,7 @@ BOUNDARY = re.compile(r"\[(?:纯代码|Agent|⏸️?\s*门禁|留白)(?:\s*\+\s*
 EDGE = re.compile(rf"(?<![\d.])({NUMBER})\s*(?:->|→)\s*(?=({NUMBER})(?![\d.]))")
 
 
-def check_graph(lines: list[str]) -> None:
+def check_graph(lines: list[str]) -> set[str]:
     indices = set()
     links = []
     for line in lines:
@@ -69,34 +74,58 @@ def check_graph(lines: list[str]) -> None:
     if top - reached:
         fail(f"connect top-level items {sorted(top - reached)} with explicit edges such as 1 -> 2")
 
+    return indices
+
 
 def fail(msg: str) -> None:
     print(f"decision_brief check failed: {msg}", file=sys.stderr)
     raise SystemExit(1)
 
 
-def extract_script_basenames(mat_path: Path) -> list[str]:
-    if not mat_path.is_file():
-        return []
-    raw = mat_path.read_text(encoding="utf-8", errors="replace").strip()
-    if not raw:
-        return []
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        return []
-    names: list[str] = []
-    if isinstance(data, dict):
-        items = data.get("deterministic_scripts") or []
-        if isinstance(items, list):
-            for item in items:
-                if isinstance(item, str) and item.strip():
-                    names.append(Path(item.strip()).name)
-                elif isinstance(item, dict):
-                    val = item.get("path") or item.get("name") or item.get("script")
-                    if isinstance(val, str) and val.strip():
-                        names.append(Path(val.strip()).name)
-    return sorted(set(n for n in names if n))
+def materials(path: Path) -> set[str]:
+    data = json.loads(path.read_text()) if path.is_file() else {}
+    names = set()
+    for group in ("deterministic_scripts", "embedded_script_contents", "submodules"):
+        for item in data.get(group) or []:
+            if isinstance(item, dict):
+                item = item.get("path") or item.get("name") or item.get("script")
+            if isinstance(item, str) and item.strip():
+                names.add(str(Path(item.strip())))
+    return names
+
+
+def material_key(source, sources):
+    # 同名源文件需用项目内相对路径区分。唯一文件仍可用短名。
+    base = Path(source).name
+    return source if sum(Path(p).name == base for p in sources) > 1 else base
+
+
+def table_rows(lines, header):
+    def cells(line):
+        return tuple(c.strip().strip("`") for c in re.split(r"(?<!\\)\|", line.strip().removeprefix("|").removesuffix("|")))
+
+    start = next((i for i, line in enumerate(lines) if cells(line) == header), None)
+    if start is None or start + 1 >= len(lines):
+        fail(f"missing table header: {' | '.join(header)}")
+    separator = cells(lines[start + 1])
+    def rule(row):
+        return all(re.fullmatch(r":?-+:?", c) for c in row)
+
+    if len(separator) != len(header) or not rule(separator):
+        fail(f"missing separator for {header[0]}")
+    rows = []
+    for line in lines[start + 2:]:
+        if not line.strip() or "|" not in line:
+            break
+        row = cells(line)
+        if row in TABLE_HEADERS:
+            break
+        if len(row) != len(header) or not all(row) or rule(row):
+            fail(f"invalid row in {header[0]}: {line}")
+        rows.append(row)
+    if not rows:
+        fail(f"empty table: {header[0]}")
+    return rows
 
 
 def main() -> int:
@@ -122,15 +151,24 @@ def main() -> int:
         if tok in text:
             fail(f"keep decision_brief.md in plain human language (remove raw schema token `{tok}`)")
 
-    check_graph(non_empty_lines)
+    indices = check_graph(non_empty_lines)
+    assets, _, controls = [table_rows(text.splitlines(), header) for header in TABLE_HEADERS]
+    for name, target, _, _, reason in assets:
+        if target not in ("Layer", "挂载", "裁判", "排除", "无") or (target == "排除" and reason in ("无", "-", "待确认")):
+            fail(f"invalid destination or reason for {name}")
+    for step, *_ in controls:
+        if step not in indices:
+            fail(f"unknown control step {step}")
+    expected = materials(ws / "inputs/existing_materials")
+    listed = [str(Path(row[0])) for row in assets if row[1] != "无"]
+    if len(set(listed)) != len(listed):
+        fail("duplicate material in table")
+    missing = [name for name in sorted(expected) if material_key(name, expected) not in listed and name not in listed]
+    if missing:
+        fail(f"missing from material table: {', '.join(sorted(missing))}")
 
     if "➡️" not in text and "默认推荐" not in text:
         fail("decision_brief.md must provide at least one `➡️ 默认推荐` choice so the user can approve directly")
-
-    expected_scripts = extract_script_basenames(ws / "inputs" / "existing_materials")
-    missing = [s for s in expected_scripts if s not in text]
-    if missing:
-        fail(f"decision_brief.md omitted existing scripts from inputs/existing_materials: {', '.join(missing)}")
 
     return 0
 

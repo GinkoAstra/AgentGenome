@@ -4,16 +4,25 @@
 | 蓝图元素 / 标签 | 成包精确落点 | 关键约束 |
 | :--- | :--- | :--- |
 | **顶层 `1 / 2 / 3` + 流转边** | `genome.yaml` 的 `spec.nodes` 与 `dependencies` / `inputs.fromNode` | 单步闭环不硬拆；互不依赖分支画并行汇聚 DAG |
-| **`[纯代码]`** | `mounts/scripts/*.py` → 原生 `entry.kind: script` 调用 `.genome/scripts/*` | 固定协议/校验/统计归脚本（0 Token），优先复用现成脚本 |
+| **`[纯代码]`** | `mounts/scripts/*.py` → 原生 `entrypoint: [...]` 调用 `.genome/scripts/*` | 固定协议/校验/统计归脚本（0 Token），优先复用现成脚本 |
 | **`[Agent]`** | `agents/<role>.md`（正文 ≤ 45 行正面配方） | 只负责语义理解、查重裁决或统筹收敛，不替脚本手算 |
 | **`[⏸ 门禁]`** | 对应高危写入/发布节点的 `startGate: "..."` | 前置节点先产出只读预演/方案供人工核对后再放行 |
 | **`[留白]`** | 运行期动态拆解开 `allowExpand: true`；下轮独立子包写 `NEXT_LOOPS.md` | 创建期只定目标与输入/输出契约，绝不写死底层微步骤 |
 
 ---
 
+## 从批准的静态表装配公用 Layer
+
+单用脚本沿用下方 mounts 示例。多个执行者共享的只读工具放在 layers/<name>/，例如 logs。
+- layer.json 写入口摘要和用途，例如 {"description":"日志归档预演","entry":"先读 INDEX.md"}。
+- INDEX.md 说明脚本入口、输入、输出及只读限制。scripts/ 保存原脚本，references/ 保存规则与参考资料。
+- 在 genome.yaml 的 spec 下声明 `layers: [{name: logs, version: "1"}]`。全包共享时使用该声明，仅个别容器需要时在对应 agent 上声明 layers。
+- 入口使用 `entrypoint: [python3, .genome/layers/logs/scripts/scan_stale_logs.py]`。索引和结果仍经 inputs/log_index、out/plan.json 传递。
+- 表中裁判落到 spec/verify_* 并由对应节点绑定。仅排除有依据且经用户批准的材料，不擅自改写或丢弃源脚本。
+
 ## 结构 A · 可执行的纯脚本单步示例
 
-单一确定性步骤直接使用 Script。以下三个文件与四份样本能独立成包，无需额外提示词或模型。调整任务时同步替换文件名、输入输出与验收逻辑。
+单一确定性步骤直接使用 Script。以下三个文件、根目录 USAGE.md 与四份样本能独立成包，无需额外提示词或模型。调整任务时同步替换文件名、输入输出与验收逻辑。
 
 **genome.yaml**
 
@@ -37,7 +46,7 @@ spec:
           agents:
             - name: counter
               index: "1"
-              entry: {kind: script, command: [python3, .genome/scripts/count.py]}
+              entrypoint: [python3, .genome/scripts/count.py]
               inputs: [{key: source, path: inputs/source, format: json}]
               outputs: [{key: result, path: out/result.json, format: json}]
 ```
@@ -173,3 +182,25 @@ data = json.loads(target.read_text(encoding="utf-8"))
 if data.get("dry_run") is not True or not isinstance(data.get("items"), list):
     sys.exit("audit_plan.json must contain dry_run=true and list items")
 ```
+
+## 环境差异与按需适配
+
+仅在依赖可变环境时使用。原脚本通过 layers 或 mounts 只读提供。同一 Worker 设置
+`routing: {entryAgents: [runner], allowedMentions: {runner: [adapter]}}`，为 Worker 和 runner 授予 mention。
+runner 用脚本做只读探测，记录客观差异到 probe.json，adapter 绑定 agents/adapter.md，默认不启动。
+
+- 环境一致，runner 直接执行原脚本并交付结果，返回 200，全程不调用模型。
+- 差异可适配，runner 通过 Sidecar mention("adapter") 传递差异依据。adapter 对照原脚本在工作区写适配实现，不修改只读层。两路共用同一份结果校验器。
+- 越权或缺少硬前置，runner 返回 400 Blocked，交 Scheduler 挂起，禁止绕过审批。
+
+## 使用说明与构建
+
+每个 Run 包在根目录生成 UTF-8 USAGE.md。开头用一句话说明包名、输入和结果。固定四节依次为
+「## 1. 直接使用」（> 可复制请求）、「## 2. 输入内容」（双列表覆盖每个输入及空值规则）、
+「## 3. 执行流程」（终端 Unicode 框线和箭头，画出回环与 ◇ 审批，有门禁须列“审批前，你可以看到：”）、
+「## 4. 最终产物」（全部输出键和另行授权事项）。与 genome.yaml 逐键核对，不用 Mermaid。
+
+有 golden_outputs 时，把固定章节、表格或 JSON 层级保留在 mounts/templates/<输出键>.md 或 .json，
+仅将具体值换成槽位并声明只读挂载。确定性部分用脚本填充，语义部分由对应 Agent 参考模板填写。
+用原样本作为 pass 真值，以缺标题或缺键的同输入样本作 fail，节点校验器同时检查结构和业务结果。
+标准输出的测试文件用 out/<输出键>。运行 agentgenome build <包目录> --out <包外归档路径>。

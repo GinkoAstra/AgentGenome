@@ -2,8 +2,9 @@ apiVersion: agentgenome.io/v1
 kind: Genome
 metadata:
   name: create-sop
+  namespace: system
   alias: "从需求创建可验证的 SOP"
-  version: 0.8.0
+  version: 0.9.0
   description: "先审核带编号和流转关系的蓝图，再将确定性工作交给脚本、语义判断交给智能体。每个节点用正反样本独立验收。"
 spec:
   runtime:
@@ -76,7 +77,7 @@ spec:
       workers:
         - id: build_pod
           alias: "按 Index 标签装配包与冒烟"
-          goal: "将定稿 Index 蓝图翻译为干净可移植 SOP 包，跑通 smoke_package.py 后输出 package_archive.tar.gz"
+          goal: "将定稿 Index 蓝图翻译为干净可移植 SOP 包，通过 agentgenome build 后输出 package_archive.tar.gz"
           dependsOn: []
           quota:
             maxProviderCalls: 14
@@ -91,7 +92,6 @@ spec:
             allowMerge: true
           mounts:
             - { from: mounts/reference/minimal-recipe.md, to: .genome/reference/minimal-recipe.md }
-            - { from: mounts/scripts/smoke_package.py, to: .genome/scripts/smoke_package.py }
           routing:
             entryAgents: [package_author]
             mergers: [package_author]

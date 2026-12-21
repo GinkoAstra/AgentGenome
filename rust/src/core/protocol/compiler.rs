@@ -20,6 +20,8 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledPackage {
     pub name: String,
+    #[serde(default = "default_ns")]
+    pub namespace: String,
     pub version: String,
     pub description: String,
     pub backend: String,
@@ -45,12 +47,18 @@ struct RawGenomeDoc {
 #[derive(Debug, Deserialize)]
 struct RawMeta {
     name: String,
+    #[serde(default = "default_ns")]
+    namespace: String,
     #[serde(default)]
     alias: Option<String>,
     #[serde(default = "default_ver")]
     version: String,
     #[serde(default)]
     description: String,
+}
+
+fn default_ns() -> String {
+    "local".into()
 }
 
 fn default_ver() -> String {
@@ -265,7 +273,7 @@ struct RawAgentBinding {
     primitives: Vec<String>,
     #[serde(default)]
     alias: Option<String>,
-    entry: Option<RawEntry>,
+    entrypoint: Option<RawEntrypoint>,
     inputs: Option<Vec<IoEntry>>,
     outputs: Option<Vec<IoEntry>>,
     index: Option<String>,
@@ -331,10 +339,10 @@ struct LayerRef {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum RawEntry {
-    Llm,
-    Script { command: Vec<String> },
+#[serde(untagged)]
+enum RawEntrypoint {
+    AgentFile(String),
+    Command(Vec<String>),
 }
 
 struct Compilation<'a> {
@@ -396,7 +404,7 @@ pub fn compile_package_with_layers(
         .iter()
         .flat_map(|node| &node.workers)
         .flat_map(|worker| &worker.agents)
-        .all(|agent| matches!(agent.entry, Some(RawEntry::Script { .. })));
+        .all(|agent| matches!(agent.entrypoint, Some(RawEntrypoint::Command(_))));
     let (backend_override, model_override, reasoning_effort_override) = if scripts_only {
         doc.spec.runtime = RawRuntime::default();
         (Some("script"), None, None)
@@ -549,6 +557,7 @@ pub fn compile_package_with_layers(
     let blobs = build.blobs.into_values().collect();
     Ok(CompiledPackage {
         name: doc.metadata.name,
+        namespace: doc.metadata.namespace,
         version: doc.metadata.version,
         description: doc.metadata.description,
         backend,
@@ -828,19 +837,27 @@ fn compile_worker(
         }
         let index = ab.index.take();
         let tags = std::mem::take(&mut ab.tags);
-        let (agent, entry) = match ab.entry.take() {
-            Some(RawEntry::Script { command }) => {
+        let (agent, entry) = match ab.entrypoint.take() {
+            Some(RawEntrypoint::Command(command)) => {
+                if command.is_empty() || command[0].trim().is_empty() {
+                    return Err(Error::invalid(
+                        "script entrypoint command must not be empty",
+                    ));
+                }
                 if !ab.agent_file.is_empty() {
                     return Err(Error::invalid(
-                        "script entry and agent ref are mutually exclusive",
+                        "script entrypoint and agent ref are mutually exclusive",
                     ));
                 }
                 for key in &ab.primitives {
-                    let name = key.strip_prefix("invoke_sop:").unwrap_or_default();
-                    if !super::entities::valid_sop_name(name) || !perms.allowed_tools.contains(key)
-                    {
+                    let allowed_pod_prim =
+                        matches!(key.as_str(), "mention" | "query_memory" | "put_memory");
+                    let allowed_sop = key
+                        .strip_prefix("invoke_sop:")
+                        .is_some_and(super::entities::valid_sop_name);
+                    if !(allowed_pod_prim || allowed_sop) || !perms.allowed_tools.contains(key) {
                         return Err(Error::invalid(
-                            "Script primitives require explicit invoke_sop:<package> permission",
+                            "Script primitives require explicit worker permission (`mention`, `query_memory`, `put_memory`, or `invoke_sop:<package>`)",
                         ));
                     }
                 }
@@ -869,9 +886,27 @@ fn compile_worker(
                 };
                 (agent, EntrySpec::Script { command })
             }
-            Some(RawEntry::Llm) | None => {
+            ep => {
+                if let Some(RawEntrypoint::AgentFile(md)) = ep {
+                    let trimmed = md.trim();
+                    if trimmed.is_empty() || !trimmed.ends_with(".md") {
+                        return Err(Error::invalid(
+                            "string entrypoint must point to a `.md` agent file; use `[cmd, ...]` for scripts",
+                        ));
+                    }
+                    if !ab.agent_file.is_empty() && ab.agent_file != trimmed {
+                        return Err(Error::invalid("conflicting entrypoint and ref"));
+                    }
+                    ab.agent_file = trimmed.to_owned();
+                }
                 if !ab.primitives.is_empty() {
                     return Err(Error::invalid("LLM primitives belong to agent frontmatter"));
+                }
+                if ab.agent_file.trim().is_empty() {
+                    return Err(Error::invalid(format!(
+                        "worker `{}` agent `{}` must declare `entrypoint` or `ref`",
+                        rw.id, ab.name
+                    )));
                 }
                 let mut agent = compile_agent_binding(
                     pkg_dir,
@@ -1157,7 +1192,7 @@ mod image_tests {
 
     fn script() -> Value {
         json!({
-            "name":"clean", "entry":{"kind":"script","command":["python3","clean.py"]},
+            "name":"clean", "entrypoint":["python3","clean.py"],
             "inputs":[{"key":"source","path":"inputs/input.csv","format":"csv"}],
             "outputs":[{"key":"result","path":"$stdout","format":"json"}]
         })
@@ -1207,8 +1242,12 @@ mod image_tests {
                 .digest
         );
         let mut bad = script();
-        bad["entry"]["command"] = json!([]);
+        bad["entrypoint"] = json!([]);
         assert!(compile(bad, json!([]), None).is_err());
+        let mut md_entry = json!({"name":"clean","entrypoint":"clean.md"});
+        assert!(compile(md_entry.clone(), json!([]), None).is_ok());
+        md_entry["entrypoint"] = json!("clean.py");
+        assert!(compile(md_entry, json!([]), None).is_err());
         Ok(())
     }
 
@@ -1263,7 +1302,7 @@ spec:
           quota: {maxDepth: 2}
           agents:
             - name: producer
-              entry: {kind: script, command: [echo, ok]}
+              entrypoint: [echo, ok]
               outputs: [{key: report, path: "$stdout", format: markdown}]
     - id: check
       inputs:
@@ -1274,7 +1313,7 @@ spec:
           quota: {maxDepth: 2}
           agents:
             - name: verifier
-              entry: {kind: script, command: [cat, data]}
+              entrypoint: [cat, data]
 "#,
         )?;
         let pkg = compile_package(dir.path(), None, None)?;
@@ -1485,19 +1524,53 @@ spec:
         assert!(
             compile(
                 script(),
-                json!([layer,{"name":"other","version":"1"}]),
-                Some(&Registry)
-            )
-            .is_err()
-        );
-        assert!(
-            compile(
-                script(),
                 json!([{"name":"base","version":"1","digest":"bad"}]),
                 Some(&Registry)
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn layer_paths_are_scoped_but_io_schemas_must_be_unambiguous() -> Result<()> {
+        let layers = json!([{"name":"base","version":"1"},{"name":"other","version":"1"}]);
+        let mut graph = compile(script(), layers.clone(), Some(&Registry))?.graph;
+        let ids = &graph.images[0].image.layers;
+        assert_eq!(ids.len(), 2);
+        for id in ids {
+            assert_eq!(
+                graph.layers[id].resources["schema.json"],
+                graph.layers[id].entry
+            );
+        }
+        let mut agent = script();
+        agent["outputs"][0]["schema"] = json!("schema.json");
+        let err = compile(agent, layers, Some(&Registry)).unwrap_err();
+        assert!(err.message.contains("ambiguous IO schema: schema.json"));
+
+        let image = &mut graph.images[0].image;
+        image.inputs[0].schema = Some("schema.json".into());
+        image.digest = image.content_digest()?;
+        let wire = serde_json::to_vec(&graph).map_err(|e| Error::internal(e.to_string()))?;
+        let mut received: GraphDefinition =
+            serde_json::from_slice(&wire).map_err(|e| Error::internal(e.to_string()))?;
+        assert_eq!(received.validate().unwrap_err().message, err.message);
+
+        // 另一层只含同名前缀时，裸路径仍精确命中一层。
+        let id = &received.images[0].image.layers[1];
+        let other = received
+            .layers
+            .get_mut(id)
+            .ok_or_else(|| Error::invalid("test layer"))?;
+        other.resources = BTreeMap::from([("schema.json/sub".into(), other.entry.clone())]);
+        received.validate()?;
+        received
+            .layers
+            .get_mut(id)
+            .ok_or_else(|| Error::invalid("test layer"))?
+            .name = "base".into();
+        assert!(received.validate().is_err());
         Ok(())
     }
 }

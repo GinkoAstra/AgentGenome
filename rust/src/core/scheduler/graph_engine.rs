@@ -688,14 +688,29 @@ fn advance(s: &RunSnapshot, n: &Node, c: &ClusterView) -> Result<Vec<SpecPatch>>
         if s.run.spec.workload_kind == WorkloadKind::Daemon {
             // An exited daemon has no next turn. Recreate its sandbox after a short backoff.
             if w.spec.desired == DesiredState::Running {
-                for agent in s.agents_for(w) {
+                let entries = &w.spec.routing.entry_agents;
+                for (idx, agent) in s.agents_for(w).enumerate() {
+                    let is_entry = if entries.is_empty() {
+                        idx == 0
+                    } else {
+                        entries.contains(&agent.spec.name)
+                    };
                     let Some(state) = agent.status.sync.as_ref() else {
                         continue;
                     };
                     if matches!(
                         state.state,
                         ContainerState::Running | ContainerState::Created
-                    ) {
+                    ) || (!is_entry
+                        && state.state == ContainerState::Idle
+                        && state.last_exit.as_ref().is_some_and(|e| {
+                            e.code == 0
+                                && matches!(
+                                    e.output.brief.status,
+                                    BriefStatus::Ready | BriefStatus::Ok
+                                )
+                        }))
+                    {
                         continue;
                     }
                     if c.now_ms.saturating_sub(state.state_since_ms) >= 1000 {

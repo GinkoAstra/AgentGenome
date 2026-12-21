@@ -1,6 +1,6 @@
 # Create a reusable SOP
 
-[create-sop 0.8.0](create-sop/genome.yaml) turns a requirement into a reviewable plan and an installable AgentGenome package. It keeps the two inputs, the approval gate, and the two outputs of 0.7.0. Use the CLI built from this checkout. The packaging checks require `compile --json`.
+[create-sop 0.9.0](create-sop/genome.yaml) turns a requirement into a reviewable plan and an installable AgentGenome package. It keeps the two inputs, the approval gate, and the two outputs of 0.7.0. Use the CLI built from this checkout. The packaging checks require `compile --json` and `build`.
 
 ## Editable PowerPoint example
 
@@ -40,14 +40,14 @@ For a new task, provide `{"deterministic_scripts":[]}` when there are no scripts
 
 ## Check a generated package
 
-Follow the [runnable recipe](create-sop/mounts/reference/minimal-recipe.md). Build one synthetic workspace each under `tests/smoke/pass/` and `tests/smoke/fail/` inside the package. Include all required input and output paths. Keep inputs identical in both samples and change only the output contents. Keep failing outputs nonempty and syntactically valid, with a wrong business result. Each verifier sees only the files declared for its own node. Use literal file paths for checked outputs. If nodes reuse paths for different data, give each its own workspace at `tests/smoke/pass/<node id>/` and `tests/smoke/fail/<node id>/`. Every node must have a self-contained Python verifier. It should exit cleanly on good input, and report an error for incorrect content, missing files and zero-byte outputs.
+Follow the [runnable recipe](create-sop/mounts/reference/minimal-recipe.md). Build one synthetic workspace each under `tests/smoke/pass/` and `tests/smoke/fail/` inside the package. Include all required input and output paths. Keep inputs identical in both samples and change only the output contents. Keep failing outputs nonempty and syntactically valid, with a wrong business result. Each verifier sees only the files declared for its own node. Use literal file paths for checked outputs. If nodes reuse paths for different data, give each its own workspace at `tests/smoke/pass/<node id>/` and `tests/smoke/fail/<node id>/`. Every node must have a self-contained verifier. It should exit cleanly on good input, and report an error for incorrect content, missing files and zero-byte outputs.
 
 ```sh
-python3 examples/create-sop/mounts/scripts/smoke_package.py work/count-items out/package_archive.tar.gz
+"$AGENTGENOME_BIN" build work/count-items -o out/package_archive.tar.gz
 # In the authoring workspace with the approved inputs/decision_brief and inputs/existing_materials
 python3 examples/create-sop/spec/verify_package.py .
 ```
 
-Final acceptance checks that each approval in the plan maps to a gated node with the corresponding agent index. Both checks compile a fresh copy and replay the samples. The optional pair `--pass-dir` and `--fail-dir` runs additional checks on external workspaces. Keep private samples outside the package. The archive may contain up to 4,096 regular files totaling 64 MiB. Avoid links and machine-specific paths.
+`verify_package.py` extracts the archive, checks that each approval in the plan maps to a gated node with the corresponding agent index, and runs `build` again. Keep private samples outside the package. The archive may contain up to 4,096 regular files totaling 64 MiB. Avoid links and machine-specific paths.
 
-These checks run Python verifier code with a temporary working directory and a limited environment. They do not sandbox arbitrary code or execute the generated workflow. Inspect the code before running it. Exercise the installed package separately on controlled inputs to confirm its real behavior.
+`build` tests each verifier against the pass and fail samples, an empty workspace and zero-byte outputs. For each node whose entry agents are all Scripts, it also runs the deterministic script entrypoints with the pass inputs and checks the actual outputs with the node’s verifier. Inspect scripts and verifiers before building. Temporary workspaces do not sandbox arbitrary code. Test the full workflow separately on controlled inputs.

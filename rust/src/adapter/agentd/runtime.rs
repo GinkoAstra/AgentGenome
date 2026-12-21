@@ -618,8 +618,9 @@ impl Manager {
         let mut layers = String::new();
         for id in &im.layers {
             let layer = self.store.layer(id)?;
+            let root = format!(".genome/layers/{}", layer.name);
             for (path, art) in &layer.resources {
-                let out = safe_path(work, &format!(".genome/layers/{}/{path}", layer.name), true)?;
+                let out = safe_path(work, &format!("{root}/{path}"), true)?;
                 let bytes = self.store.artifacts.get(art)?;
                 if out.exists() && fs::read(&out)? != bytes {
                     return Err(Error::invalid("conflicting layer file"));
@@ -627,8 +628,18 @@ impl Manager {
                 atomic(&out, &bytes, true)?;
             }
             let entry = self.store.artifacts.get(&layer.entry)?;
+            let files = layer
+                .resources
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(",");
             layers.push_str(&format!(
-                "<layer>{}</layer>",
+                r#"<layer name="{}" root="{}" description="{}" files="{}">{}</layer>"#,
+                xml_attr(&layer.name),
+                xml_attr(&root),
+                xml_attr(&layer.description),
+                xml_attr(&files),
                 xml(&String::from_utf8_lossy(&entry))
             ));
         }
@@ -1236,6 +1247,15 @@ fn xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+fn xml_attr(s: &str) -> String {
+    xml(s)
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+        .replace('\n', "&#10;")
+        .replace('\t', "&#9;")
+        .replace('\r', "&#13;")
 }
 
 fn vendor(backend: &str) -> Result<Box<dyn VendorDriver>> {

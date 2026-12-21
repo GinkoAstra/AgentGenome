@@ -7,7 +7,7 @@ use super::packages::{
     RuntimeProfile, export_run_outputs, install_package_from_path, install_package_from_run,
     installed_packages, resolve_package_ref,
 };
-use crate::core::protocol::entities::DesiredRunState;
+use crate::core::protocol::entities::{DesiredRunState, WorkloadKind};
 use crate::core::protocol::{Error, Result};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -55,7 +55,7 @@ pub async fn handle_rpc_message(msg: &Value, explicit_data_dir: Option<&Path>) -
                 "name": SERVER_NAME,
                 "version": SERVER_VERSION
             },
-            "instructions": "AgentGenome MCP server (`Package` · `Run` · `Artifact`). Call `ag_connect` first to discover installed SOP packages and active Runs/services (e.g. `agent-hub`), `ag_channel` to message or approve nodes/services, and `ag_get_run_trace` for compact `ControlBrief` status."
+            "instructions": "AgentGenome MCP server (`Package` · `Run` · `Artifact`). Call `ag_connect` first to discover installed SOP packages, active Runs, and online Daemon services, `ag_channel` to message or approve nodes/services, and `ag_get_run_trace` for compact `ControlBrief` status."
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
@@ -285,21 +285,41 @@ async fn dispatch_tool(
     match name {
         "ag_connect" => {
             let mut installed = installed_packages(&home, &profile)?;
-            installed.sort_by_key(|p| !matches!(p.name.as_str(), "create-sop" | "agent-hub"));
+            installed.sort_by_key(|p| p.namespace != "system");
             let mut packages = Vec::new();
             if !installed.iter().any(|p| p.name == "create-sop") {
                 let builtin = crate::core::protocol::yaml_lite::parse_yaml_doc(include_str!(
                     "../../../examples/create-sop/genome.yaml"
                 ))?;
-                packages.push(json!({"name":"create-sop","namespace":"system","version":builtin["metadata"]["version"],"has_pinned_runtime":builtin["spec"]["runtime"]["requireExactModel"]}));
+                let ns = builtin["metadata"]["namespace"]
+                    .as_str()
+                    .unwrap_or("system");
+                packages.push(json!({"name":"create-sop","namespace":ns,"version":builtin["metadata"]["version"],"has_pinned_runtime":builtin["spec"]["runtime"]["requireExactModel"]}));
             }
             for p in installed.into_iter().take(12 - packages.len()) {
-                packages.push(json!({"name":p.name,"namespace":if matches!(p.name.as_str(),"create-sop"|"agent-hub"){"system"}else{"local"},"version":p.version,"has_pinned_runtime":p.has_pinned_runtime}));
+                packages.push(json!({"name":p.name,"namespace":p.namespace,"version":p.version,"has_pinned_runtime":p.has_pinned_runtime}));
             }
             let mut runs = daemon.client.list_runs().await?;
             runs.sort_by_key(|r| {
                 r.status.phase.is_terminal() || r.spec.desired != DesiredRunState::Running
             });
+            let services: Vec<Value> = runs
+                .iter()
+                .filter(|r| {
+                    r.spec.workload_kind == WorkloadKind::Daemon
+                        && r.spec.desired == DesiredRunState::Running
+                        && !r.status.phase.is_terminal()
+                })
+                .map(|r| {
+                    json!({
+                        "run_id": r.meta.id,
+                        "name": r.spec.graph_name,
+                        "phase": r.status.phase,
+                        "endpoint": r.spec.policy.endpoint,
+                        "view_url": format!("{ep}/trace/live?run={}", r.meta.id)
+                    })
+                })
+                .collect();
             let recent: Vec<Value> = runs
                 .iter()
                 .take(6)
@@ -322,6 +342,7 @@ async fn dispatch_tool(
                 "daemon_pid": daemon.record.pid,
                 "runtime": profile,
                 "packages": packages,
+                "services": services,
                 "recent_runs": recent
             }))
         }
@@ -412,6 +433,7 @@ async fn dispatch_tool(
                 }
             }
             let cur = daemon.client.get_run(run_id).await?;
+            super::prepare_apply(&daemon.client, &cur, &mut uploaded).await?;
             let opt_inputs = if uploaded.is_empty() {
                 None
             } else {
