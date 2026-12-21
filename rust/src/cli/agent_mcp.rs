@@ -9,13 +9,13 @@
 use crate::core::client::CoreClient;
 use crate::core::controller::LocalWorktreeMaterializer;
 use crate::core::protocol::entities::{
-    AgentTemplate, JoinRule, PodRoutingPolicy, SessionMode, WorkerTemplate,
+    AgentTemplate, JoinRule, PodRoutingPolicy, SessionMode, WorkerTemplate, WorkloadPolicy,
 };
 use crate::core::protocol::model::{ArtifactRef, PermissionSet, Quota};
 use crate::core::protocol::ports::WorkspaceMaterializer;
 use crate::core::protocol::primitives::{MentionTarget, SignalImpact};
-use crate::core::protocol::{Error, Result};
-use crate::core::tools::{AgentToolCall, AgentToolOutput};
+use crate::core::protocol::{Error, ErrorCode, Result};
+use crate::core::tools::AgentToolCall;
 use base64::Engine as _;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,7 +64,9 @@ impl AgentPodEnv {
     }
 
     pub fn allows(&self, tool_name: &str) -> bool {
-        self.granted_tools.contains("*") || self.granted_tools.contains(tool_name)
+        // Scheduler 不签发通配符，服务调用只认明确授权。
+        let service = tool_name == "call_service" || tool_name.starts_with("call_service:");
+        self.granted_tools.contains(tool_name) || (!service && self.granted_tools.contains("*"))
     }
 }
 
@@ -121,45 +123,31 @@ pub async fn handle_agent_rpc(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            if matches!(name, "read_worktree_file" | "list_worktree_files") {
-                match execute_readonly_worktree_tool(env, name, &args) {
-                    Ok(val) => Ok(json!({
-                        "content": [{
-                            "type": "text",
-                            "text": serde_json::to_string_pretty(&val).unwrap_or_default()
-                        }],
-                        "structuredContent": val,
-                        "isError": false
-                    })),
-                    Err(err) => Ok(json!({
-                        "content": [{
-                            "type": "text",
-                            "text": format!("error ({:?}): {}", err.code, err.message)
-                        }],
-                        "isError": true
-                    })),
-                }
+            let result = if matches!(name, "read_worktree_file" | "list_worktree_files") {
+                execute_readonly_worktree_tool(env, name, &args).map(ToolReply::Json)
             } else {
-                match execute_container_tool(env, materializer, name, &args).await {
-                    Ok(out) => {
-                        let val = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
-                        Ok(json!({
-                            "content": [{
-                                "type": "text",
-                                "text": serde_json::to_string_pretty(&val).unwrap_or_default()
-                            }],
-                            "structuredContent": val,
-                            "isError": false
-                        }))
-                    }
-                    Err(err) => Ok(json!({
-                        "content": [{
-                            "type": "text",
-                            "text": format!("error ({:?}): {}", err.code, err.message)
-                        }],
-                        "isError": true
-                    })),
-                }
+                execute_tool(env, materializer, name, &args).await
+            };
+            match result {
+                Ok(ToolReply::Text(text)) => Ok(json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                })),
+                Ok(ToolReply::Json(val)) => Ok(json!({
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&val).unwrap_or_default()
+                    }],
+                    "structuredContent": val,
+                    "isError": false
+                })),
+                Err(err) => Ok(json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("error ({:?}): {}", err.code, err.message)
+                    }],
+                    "isError": true
+                })),
             }
         }
         other => Err((-32601, format!("method not found: `{other}`"))),
@@ -197,6 +185,30 @@ pub fn filtered_tool_schemas(env: &AgentPodEnv) -> Vec<Value> {
             "package":{"type":"string","enum":targets},
             "inputs":{"type":"object","additionalProperties":{"type":"string"}},
             "wait":{"type":"boolean","default":false}}}}));
+    }
+    // 控制器只注入受管路由标记。具体目标由 Sidecar 按绑定检查并审计。
+    if std::env::var("AG_MANAGED_SERVICES").as_deref() == Ok("1") {
+        let targets: Vec<_> = env
+            .granted_tools
+            .iter()
+            .filter_map(|s| s.strip_prefix("call_service:"))
+            .filter(|s| valid_service_name(s))
+            .collect();
+        if env.allows("call_service") || !targets.is_empty() {
+            let mut service = json!({"type":"string","pattern":"^[a-zA-Z0-9_-]+$"});
+            if !env.allows("call_service") {
+                service["enum"] = json!(targets);
+            }
+            out.push(json!({
+                "name": "call_service",
+                "description": "Query a service declared in policy.uses through the Pod sidecar.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"service": service, "payload": {"type": "object"}},
+                    "required": ["service", "payload"]
+                }
+            }));
+        }
     }
     if env.granted_tools.contains("read_worktree_file") {
         out.push(json!({
@@ -484,12 +496,106 @@ fn resolve_git_ref_sha(worktree: &Path, git_ref: &str) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+fn valid_service_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+enum ToolReply {
+    Json(Value),
+    Text(String),
+}
+
+// Sidecar 统一标注 application/json，按实际响应体区分 JSON 和纯文本。
+fn service_reply(body: &[u8]) -> Result<ToolReply> {
+    if let Ok(value) = serde_json::from_slice(body) {
+        return Ok(ToolReply::Json(value));
+    }
+    let text = std::str::from_utf8(body)
+        .map_err(|e| Error::internal(format!("invalid UTF-8 service response: {e}")))?;
+    Ok(ToolReply::Text(text.to_owned()))
+}
+
+async fn call_service(env: &AgentPodEnv, args: &Value) -> Result<ToolReply> {
+    let service = args["service"]
+        .as_str()
+        .filter(|s| valid_service_name(s))
+        .ok_or_else(|| Error::invalid("service must match [a-zA-Z0-9_-]+"))?;
+    if !env.allows("call_service") && !env.allows(&format!("call_service:{service}")) {
+        return Err(Error::unauthorized(
+            "call_service not granted for this service",
+        ));
+    }
+    let payload = args["payload"]
+        .as_object()
+        .ok_or_else(|| Error::invalid("payload must be an object"))?;
+    let addr = WorkloadPolicy::service_address(&env.endpoint)?;
+    if !addr.ip().is_loopback() {
+        return Err(Error::invalid("expected a loopback sidecar endpoint"));
+    }
+    let transport = |e: reqwest::Error| {
+        let message = if e.is_timeout() {
+            format!("call_service timed out for {service}")
+        } else {
+            e.to_string()
+        };
+        Error::new(ErrorCode::BackendUnavailable, message)
+    };
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(transport)?
+        .post(format!("http://{addr}/v1/data/{service}"))
+        .bearer_auth(&env.token)
+        .json(payload)
+        .send()
+        .await
+        .map_err(transport)?;
+    let status = response.status();
+    let body = response.bytes().await.map_err(transport)?;
+    if !status.is_success() {
+        let code = match status.as_u16() {
+            400 => ErrorCode::InvalidArgument,
+            401 | 403 => ErrorCode::Unauthorized,
+            _ => ErrorCode::BackendUnavailable,
+        };
+        let mut message = format!("HTTP {status}");
+        if !body.is_empty() {
+            message.push_str(": ");
+            message.push_str(&String::from_utf8_lossy(&body));
+        }
+        return Err(Error::new(code, message));
+    }
+    service_reply(&body)
+}
+
 pub async fn execute_container_tool(
     env: &AgentPodEnv,
     materializer: &dyn WorkspaceMaterializer,
     tool_name: &str,
     args: &Value,
-) -> Result<AgentToolOutput> {
+) -> Result<Value> {
+    // agent-tool 以 JSON 输出所有成功值，纯文本按字符串无损传递。
+    match execute_tool(env, materializer, tool_name, args).await? {
+        ToolReply::Json(value) => Ok(value),
+        ToolReply::Text(text) => Ok(Value::String(text)),
+    }
+}
+
+async fn execute_tool(
+    env: &AgentPodEnv,
+    materializer: &dyn WorkspaceMaterializer,
+    tool_name: &str,
+    args: &Value,
+) -> Result<ToolReply> {
+    if tool_name == "call_service" {
+        return call_service(env, args).await;
+    }
+
     // Do NOT short-circuit `granted_tools` purely client-side when a server is reachable:
     // forwarding to `/v1/agent/tool` ensures `CoreApi` enforces RBAC AND records
     // `agent_tool_rejected` in the central SQLite `events` audit log!
@@ -762,7 +868,9 @@ pub async fn execute_container_tool(
         other => return Err(Error::invalid(format!("unknown Pod primitive `{other}`"))),
     };
 
-    client.call_agent_tool(&call).await
+    serde_json::to_value(client.call_agent_tool(&call).await?)
+        .map(ToolReply::Json)
+        .map_err(|e| Error::internal(e.to_string()))
 }
 
 /// When a `reviewer` mounted on `main` (`<pod>/shared`) merges `source_branch = "feat-work"`,
@@ -1128,4 +1236,20 @@ fn extract_parent_context(
     Err(Error::not_found(format!(
         "parent worker `{worker_id}` not found in run trace"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_reply_preserves_text_and_distinguishes_json_strings() {
+        for text in ["hub-ready", "  原文\r\n第二行\n", ""] {
+            assert!(matches!(service_reply(text.as_bytes()), Ok(ToolReply::Text(s)) if s == text));
+        }
+        assert!(
+            matches!(service_reply(br#""hub-ready""#), Ok(ToolReply::Json(v)) if v == "hub-ready")
+        );
+        assert!(service_reply(&[0xff]).is_err());
+    }
 }

@@ -84,6 +84,7 @@ pub(crate) fn tool_mount(
     state_root: &Path,
     driver: &str,
     spec: &ContainerStartSpec,
+    managed_services: Option<&str>,
 ) -> Result<Option<ToolMcpMount>> {
     let (Some(ep), Some(tok)) = (spec.tool_endpoint.as_deref(), spec.tool_token.as_deref()) else {
         return Ok(None);
@@ -103,7 +104,7 @@ pub(crate) fn tool_mount(
         mcp_tools.push("read_worktree_file".into());
         mcp_tools.push("list_worktree_files".into());
     }
-    let env = BTreeMap::from([
+    let mut env = BTreeMap::from([
         ("AGENTGENOME_ENDPOINT".into(), ep.to_owned()),
         ("AGENTGENOME_TOKEN".into(), tok.to_owned()),
         ("AGENTGENOME_RUN_ID".into(), spec.run_id.as_str().to_owned()),
@@ -129,6 +130,9 @@ pub(crate) fn tool_mount(
         ),
         ("AGENTGENOME_GRANTED_TOOLS".into(), mcp_tools.join(",")),
     ]);
+    if let Some(marker) = managed_services {
+        env.insert("AG_MANAGED_SERVICES".into(), marker.to_owned());
+    }
     let mcp_config_file = state_root.join(format!("{}.mcp.json", slug(&spec.agent_id)));
     let cfg_json = serde_json::json!({
         "mcpServers": {
@@ -397,7 +401,7 @@ impl<D: VendorDriver> AgentRuntime for SharedAgentRuntime<D> {
         {
             return Err(Error::new(ErrorCode::Busy, "container turn still active"));
         }
-        let tool_mount = tool_mount(&self.state_root, self.driver.name(), &slot.spec)?;
+        let tool_mount = tool_mount(&self.state_root, self.driver.name(), &slot.spec, None)?;
         let mut launch = self.driver.build_launch(
             &slot.spec,
             input,

@@ -1,0 +1,5 @@
+{
+  "tags": ["system"],
+  "description": "Pinned single-client agent-manager toolkit",
+  "entry": "Use store.Paths(isolated_home) and one explicit target."
+}

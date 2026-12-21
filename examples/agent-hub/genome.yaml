@@ -3,21 +3,25 @@ kind: Genome
 metadata:
   name: agent-hub
   namespace: system
-  version: 0.1.0
-  description: Local exact capability lookup and isolated, approved single-client delivery.
+  version: 0.3.0
+  description: Deterministic capability contracts and isolated delivery.
 spec:
-  runtime: {backend: script}
   policy: {endpoint: "http://127.0.0.1:18732/channel", soft_quota: true, volumes: [hub-catalog]}
   layers: [{name: hub-toolkit, version: "1"}]
   nodes:
     - id: serve
+      contract:
+        verifier: spec/verify_hub.py
       workers:
         - id: hub
-          goal: Serve the read-only catalog and isolate all deliveries in this Pod.
-          quota: {maxDepth: 1}
-          mounts: [{from: mounts/hub.py, to: .genome/scripts/hub.py}]
+          goal: Serve the read-only catalog and isolate deliveries.
+          quota: {maxProviderCalls: 32, maxToolCalls: 96, maxTokens: 320000, maxWallSecs: 900, maxDepth: 1}
+          mounts:
+            - {from: mounts/hub.py, to: .genome/scripts/hub.py}
+            - {from: spec/verify_hub.py, to: .genome/spec/verify_hub.py}
+          routing: {entryAgents: [directory]}
           agents:
             - name: directory
               tags: [server]
-              entry: {kind: script, command: [python3, -IB, .genome/scripts/hub.py]}
+              entrypoint: [python3, -IB, .genome/scripts/hub.py]
               mountBranch: main

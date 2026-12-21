@@ -259,7 +259,7 @@ fn bindings_are_private_validated_and_stable() {
 fn script(name: &str, body: &str) -> Value {
     json!({"apiVersion":"agentgenome.io/v1","kind":"Genome","metadata":{"name":name},
  "spec":{"nodes":[{"id":"step","workers":[{"id":"work","goal":"serve","quota":{"maxDepth":2},
- "agents":[{"name":"main","entry":{"kind":"script","command":["python3","-u","-c",body]}}]}]}]}})
+ "agents":[{"name":"main","entrypoint":["python3","-u","-c",body]}]}]}]}})
 }
 impl Home {
     fn install(&self, doc: &Value) {
@@ -381,12 +381,7 @@ fn fixed_service_rejects_bind_failure_even_after_sandbox_rollback() {
     home.until(&["agentd", "ps"], |v| v == &json!([]));
 }
 
-async fn through_sidecar(home: &Home) {
-    use agentgenome::core::protocol::entities::RunPhase;
-    let rec = home.up();
-    let client =
-        agentgenome::core::client::CoreClient::new(rec.endpoint, rec.token, Duration::from_secs(3))
-            .unwrap();
+fn apply_reader(home: &Home) -> String {
     let draft = home.run(&["draft", "reader"]);
     let id = draft
         .split("run_id=")
@@ -396,20 +391,449 @@ async fn through_sidecar(home: &Home) {
         .next()
         .unwrap();
     home.run(&["apply", id]);
+    id.to_owned()
+}
+
+async fn through_sidecar(home: &Home) -> String {
+    use agentgenome::core::protocol::entities::RunPhase;
+    let rec = home.up();
+    let client =
+        agentgenome::core::client::CoreClient::new(rec.endpoint, rec.token, Duration::from_secs(3))
+            .unwrap();
+    let id = apply_reader(home);
     let start = Instant::now();
     loop {
-        let run = client.get_run(id).await.unwrap();
+        let run = client.get_run(&id).await.unwrap();
         if run.status.phase.is_terminal() || start.elapsed() > Duration::from_secs(7) {
             assert_eq!(
                 run.status.phase,
                 RunPhase::Succeeded,
                 "{}",
-                client.get_run_trace(id).await.unwrap()
+                client.get_run_trace(&id).await.unwrap()
             );
             break;
         }
         tokio::time::sleep(Duration::from_millis(75)).await;
     }
+    id
+}
+
+// 只替代外部模型。读取真实的节点输入和运行时下发的 stdio 配置，工具与路由均由容器提供。
+const QUERY_DRIVER: &str = r#"#!/usr/bin/env python3
+import json, os, re, signal, subprocess, sys
+from pathlib import Path
+from xml.etree import ElementTree
+
+entry = ElementTree.fromstring(sys.stdin.read()).findtext('entry')
+if entry == 'inspect grants':
+    observed = dict(managed=os.environ['AG_MANAGED_SERVICES'],
+                    granted=os.environ['AGENTGENOME_GRANTED_TOOLS'], mcp='--mcp-config' in sys.argv)
+    # 空授权没有 merge，回传实际进程收到的授权后等待测试撤销 Run。
+    receipt = Path(__file__).parent / os.environ['AGENTGENOME_RUN_ID']
+    pending = receipt.with_suffix('.tmp')
+    pending.write_text(json.dumps(observed))
+    pending.rename(receipt)
+    signal.pause()
+query = json.loads(entry)
+cfg = json.loads(Path(sys.argv[sys.argv.index('--mcp-config')+1]).read_text())
+pod = cfg['mcpServers']['agentgenome_pod']
+assert pod['args'] == ['agent-mcp']
+assert sys.argv[sys.argv.index('--disallowed-tools')+1] == 'Bash'
+
+def rpc(method, **params):
+    request = dict(jsonrpc='2.0', id=1, method=method, params=params)
+    reply = subprocess.run([pod['command'], *pod['args']], env=pod['env'],
+                           input=json.dumps(request)+'\n', text=True, capture_output=True,
+                           check=True, timeout=5)
+    return json.loads(reply.stdout)['result']
+
+print(json.dumps(dict(type='system', session_id=pod['env']['AGENTGENOME_AGENT_ID'])))
+tools = [t['name'] for t in rpc('tools/list')['tools']]
+response = rpc('tools/call', name='call_service', arguments=query)
+if not response['isError']:
+    if tools.count('call_service') != 1:
+        print(json.dumps(dict(type="error", message=f"call_service missing or duplicated: {tools}")))
+        sys.exit(1)
+    brief = response['structuredContent']
+    assert brief['status'] == 200, brief
+    kind, version = brief['summary'].split(' · ')[0].split()
+    result = dict(name=query['payload']['name'], type=kind, version=version, inputs=[], outputs=[])
+    for line in brief['checkpoints']:
+        direction, key, fmt, required = re.fullmatch(r'(in|out): (\w+) \((\w+)(?:, (required|optional))?\)', line).groups()
+        port = dict(key=key, format=fmt)
+        if direction == 'in':
+            port['required'] = required == 'required'
+            result['inputs'].append(port)
+        else:
+            result['outputs'].append(port)
+    result.update(ref.split('=', 1) for ref in brief['refs'])
+else:
+    result = dict(listed='call_service' in tools, error=response['content'][0]['text'])
+Path('selection.json').write_text(json.dumps(result))
+merged = rpc('tools/call', name='merge', arguments=dict(summary='query', seal_pod=True,
+             output_files=dict(selection='selection.json')))
+assert not merged['isError'], merged
+print(json.dumps(dict(type='result', result='query')))
+"#;
+
+fn write_report_kit(dir: &Path) {
+    fs::create_dir_all(dir.join("spec")).unwrap();
+    fs::write(
+        dir.join("genome.yaml"),
+        r#"apiVersion: agentgenome.io/v1
+kind: Genome
+metadata:
+  name: report-kit
+  version: 0.1.0
+  description: Assemble a Markdown report from a feature spec and optional JSON records
+spec:
+  io:
+    inputs: [feature_spec, acceptance_slot, work_result]
+    outputs: {delivery_report: {fromNode: assemble, key: delivery_report}}
+  nodes:
+    - id: assemble
+      inputs:
+        feature_spec: {fromRunInput: feature_spec}
+        acceptance_slot: {fromRunInput: acceptance_slot}
+        work_result: {fromRunInput: work_result}
+      contract: {verifier: spec/verify_report.py, requiredOutputs: [delivery_report]}
+      workers:
+        - id: writer
+          goal: Append the supplied records to the feature spec
+          quota: {maxDepth: 2}
+          agents:
+            - name: render
+              entrypoint: [sh, -ec, 'cat inputs/feature_spec > report.md; for f in inputs/acceptance_slot inputs/work_result; do if test -f "$f"; then echo >> report.md; cat "$f" >> report.md; fi; done']
+              inputs:
+                - {key: feature_spec, path: inputs/feature_spec, format: markdown, required: true}
+                - {key: acceptance_slot, path: inputs/acceptance_slot, format: json, required: false}
+                - {key: work_result, path: inputs/work_result, format: json, required: false}
+              outputs: [{key: delivery_report, path: report.md, format: markdown}]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("USAGE.md"),
+        r#"report-kit assembles a Markdown report from a feature spec and optional records.
+
+## 1. 直接使用
+> Run report-kit with the attached feature spec.
+
+## 2. 输入内容
+| Input | Content |
+|---|---|
+| feature_spec | Required Markdown spec |
+| acceptance_slot | Optional JSON acceptance record |
+| work_result | Optional JSON result |
+
+## 3. 执行流程
+┌──────────┐
+│ assemble │ → report.md
+└──────────┘
+
+## 4. 最终产物
+delivery_report contains the spec followed by any supplied records in input order.
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("spec/verify_report.py"),
+        r#"#!/usr/bin/env python3
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+spec = root / 'inputs/feature_spec'
+report = root / 'report.md'
+if not spec.is_file() or not report.is_file():
+    sys.exit(1)
+parts = [spec.read_bytes()]
+for key in ('acceptance_slot', 'work_result'):
+    record = root / 'inputs' / key
+    if record.is_file():
+        parts.append(record.read_bytes())
+sys.exit(0 if parts[0].strip() and report.read_bytes() == b'\n'.join(parts) else 1)
+"#,
+    )
+    .unwrap();
+    for (case, report) in [("pass", "# Export"), ("fail", "# Import")] {
+        let sample = dir.join("tests/smoke").join(case);
+        fs::create_dir_all(sample.join("inputs")).unwrap();
+        fs::write(sample.join("inputs/feature_spec"), "# Export").unwrap();
+        fs::write(sample.join("report.md"), report).unwrap();
+    }
+}
+
+async fn start_agent_hub(home: &Home) -> (String, String) {
+    use agentgenome::cli::packages::install_package_dir;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = home.path();
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples");
+    let profile = Default::default();
+    let report = root.join("report-kit");
+    write_report_kit(&report);
+    install_package_dir(&root.join(".agentgenome"), &report, &profile).unwrap();
+    install_package_dir(root, &examples.join("agent-hub"), &profile).unwrap();
+    let hub = root.join("packages/agent-hub");
+    let catalog = root.join("catalog");
+    assert!(
+        Command::new("python3")
+            .env("HOME", root)
+            .arg("-IB")
+            .arg(hub.join("prepare.py"))
+            .arg("--home")
+            .arg(root)
+            .arg(&catalog)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let entries: Value =
+        serde_json::from_slice(&fs::read(catalog.join("catalog.json")).unwrap()).unwrap();
+
+    // 固定 endpoint 禁止 CLI 覆盖，只改临时包的端口，保留原包 /channel 与所有挂载。
+    let manifest = hub.join("genome.yaml");
+    let source = fs::read_to_string(&manifest).unwrap();
+    let endpoint = format!("{}/channel", fixed_endpoint());
+    assert!(source.contains("http://127.0.0.1:18732/channel"));
+    fs::write(
+        manifest,
+        source.replace("http://127.0.0.1:18732/channel", &endpoint),
+    )
+    .unwrap();
+
+    let driver = root.join("qodercli");
+    fs::write(&driver, QUERY_DRIVER).unwrap();
+    fs::set_permissions(driver, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", root.display(), std::env::var("PATH").unwrap());
+    let up = home
+        .cmd(&["up"])
+        .env("PATH", path)
+        .env_remove("AG_MANAGED_SERVICES")
+        .output()
+        .unwrap();
+    assert!(
+        up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    home.run(&[
+        "volume",
+        "bind",
+        "hub-catalog",
+        catalog.to_str().unwrap(),
+        "--mode",
+        "ro",
+    ]);
+    let daemon = home.json(&["daemon", "apply", "agent-hub"]);
+    let id = daemon["run_id"].as_str().unwrap();
+    let rec = read_record(root).unwrap();
+    let client =
+        agentgenome::core::client::CoreClient::new(rec.endpoint, rec.token, Duration::from_secs(3))
+            .unwrap();
+    wait_teacher(&client, id, "running", 1).await;
+    (
+        id.to_owned(),
+        entries["report-kit"]["sha256_16"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    )
+}
+
+#[tokio::test]
+async fn agent_hub_contract_teacher() {
+    use std::{io::Write, process::Stdio};
+    let home = Home::new();
+    let (id, digest) = start_agent_hub(&home).await;
+    let msg = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"ag_channel","arguments":{"run_id":id,"msg_id":"contract","action":"send",
+        "kind":"query","mode":"exact","payload":{"name":"report-kit"}}}});
+    let mut mcp = home
+        .cmd(&["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(mcp.stdin.take().unwrap(), "{msg}").unwrap();
+    let out = mcp.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let brief = &reply["result"]["structuredContent"];
+    assert_eq!(brief["status"], 200, "{reply}");
+    let size = serde_json::to_vec(brief).unwrap().len();
+    assert!(size <= 2048);
+    eprintln!("{id} ag_channel {size}B {brief}");
+    assert_eq!(
+        brief["summary"],
+        "sop 0.1.0 · Assemble a Markdown report from a feature spec and optional JSON records"
+    );
+    assert_eq!(
+        brief["checkpoints"],
+        json!([
+            "in: feature_spec (markdown, required)",
+            "in: acceptance_slot (json, optional)",
+            "in: work_result (json, optional)",
+            "out: delivery_report (markdown)"
+        ])
+    );
+    assert_eq!(
+        brief["refs"],
+        json!([
+            format!("sha256_16={digest}"),
+            "usage=source/report-kit/USAGE.md"
+        ])
+    );
+    home.run(&["daemon", "stop", &id]);
+}
+
+#[tokio::test]
+async fn agent_hub_contract_empty_worker_cannot_self_grant() {
+    let home = Home::new();
+    let (id, _) = start_agent_hub(&home).await;
+    let rec = read_record(home.path()).unwrap();
+    let client =
+        agentgenome::core::client::CoreClient::new(rec.endpoint, rec.token, Duration::from_secs(3))
+            .unwrap();
+    home.install(&json!({"apiVersion":"agentgenome.io/v1","kind":"Genome","metadata":{"name":"reader"},
+        "spec":{"runtime":{"backend":"qoder","model":"dfmodel","requireExactModel":true},
+            "policy":{"uses":["agent-hub"]},
+            "nodes":[{"id":"query","workers":[{"id":"select","goal":"Inspect grants","quota":{"maxDepth":2,"maxWallSecs":30},
+                "permissions":{"allowShell":false,"allowedTools":[]},
+                "agents":[{"name":"reader","ref":"reader.md"}]}]}]}}));
+    let mut observations = Vec::new();
+    for tool in ["call_service", "call_service:agent-hub"] {
+        let card = format!(
+            "---\nname: reader\nrole: researcher\nprimitives: [\"{tool}\"]\n---\ninspect grants\n"
+        );
+        fs::write(home.path().join("packages/reader/reader.md"), card).unwrap();
+        let run = apply_reader(&home);
+        let receipt = home.path().join(&run);
+        let start = Instant::now();
+        while !receipt.is_file() {
+            assert!(
+                start.elapsed() < Duration::from_secs(7),
+                "{run} missing grant receipt"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let observed: Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
+        let trace = client.get_run_trace(&run).await.unwrap();
+        let agent = &trace["nodes"][0]["workers"][0]["agents"][0];
+        assert_eq!(agent["spec"]["granted_tools"], json!([tool]));
+        let targets = agent["spec"]["relation"]["allowed_targets"]
+            .as_array()
+            .unwrap();
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.as_str().unwrap().starts_with("agent-hub="))
+        );
+        client
+            .set_run_desired(
+                &run,
+                agentgenome::core::protocol::entities::DesiredRunState::Cancelled,
+                trace["run"]["meta"]["revision"].as_u64().unwrap(),
+            )
+            .await
+            .unwrap();
+        eprintln!("{run} requested={tool} received={observed}");
+        observations.push(observed);
+    }
+    let denied = json!({"managed":"1","granted":"","mcp":false});
+    assert_eq!(observations, [denied.clone(), denied]);
+    home.run(&["daemon", "stop", &id]);
+}
+
+#[tokio::test]
+async fn agent_hub_contract_query_node_and_sidecar_denial() {
+    let home = Home::new();
+    let (id, digest) = start_agent_hub(&home).await;
+    let mut reader = json!({"apiVersion":"agentgenome.io/v1","kind":"Genome","metadata":{"name":"reader"},
+        "spec":{"runtime":{"backend":"qoder","model":"dfmodel","requireExactModel":true},
+            "io":{"outputs":{"selection":{"fromNode":"query","key":"selection"}}},
+            "nodes":[{"id":"query","contract":{"verifier":"spec/verify_selection.py","requiredOutputs":["selection"]},
+              "workers":[{"id":"select","goal":"Query the contract and seal the selection","quota":{"maxDepth":2,"maxWallSecs":30},
+                "permissions":{"allowShell":false,"allowMerge":true},
+                "agents":[{"name":"reader","ref":"agents/reader.md","outputs":[
+                    {"key":"selection","path":"selection.json","format":"json"}]}]}]}]}});
+    let pkg = home.path().join("packages/reader");
+    fs::create_dir_all(pkg.join("agents")).unwrap();
+    fs::create_dir_all(pkg.join("spec")).unwrap();
+    let card = r#"---
+name: reader
+role: researcher
+host_tools: [Write]
+primitives: ["{tool}", merge]
+write_paths: [selection.json]
+io:
+  outputs: [selection.json]
+---
+{"service":"agent-hub","payload":{"kind":"query","name":"report-kit"}}
+"#;
+    for (allowed, tool) in [
+        (false, "call_service"),
+        (true, "call_service"),
+        (true, "call_service:agent-hub"),
+    ] {
+        fs::write(pkg.join("agents/reader.md"), card.replace("{tool}", tool)).unwrap();
+        reader["spec"]["nodes"][0]["workers"][0]["permissions"]["allowedTools"] =
+            json!([tool, "merge"]);
+        if allowed {
+            reader["spec"]["policy"] = json!({"uses":["agent-hub"]});
+        }
+        home.install(&reader);
+        let check = if allowed {
+            r#"assert s['name'] == 'report-kit' and s['type'] == 'sop' and s['version'] == '0.1.0'
+assert s['inputs'] == [dict(key='feature_spec', format='markdown', required=True),
+                       dict(key='acceptance_slot', format='json', required=False),
+                       dict(key='work_result', format='json', required=False)]
+assert s['outputs'] == [dict(key='delivery_report', format='markdown')]
+assert s['usage'] == 'source/report-kit/USAGE.md'
+"#
+        } else {
+            "assert not s['listed'] and 'HTTP 403' in s['error']"
+        };
+        let verifier = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+s = json.loads((Path(sys.argv[1]) / 'selection.json').read_text())
+{check}
+"#
+        );
+        fs::write(pkg.join("spec/verify_selection.py"), verifier).unwrap();
+        let run = through_sidecar(&home).await;
+        home.run(&["export", &run, "--out", &run]);
+        let selection: Value =
+            serde_json::from_slice(&fs::read(home.path().join(&run).join("selection")).unwrap())
+                .unwrap();
+        if allowed {
+            assert_eq!(selection["sha256_16"], digest);
+        } else {
+            assert_eq!(selection["listed"], false);
+            assert!(
+                selection["error"].as_str().unwrap().contains("HTTP 403"),
+                "{selection}"
+            );
+        }
+        let audit = fs::read_to_string(home.path().join("agentd/audit.jsonl")).unwrap();
+        let decisions: Vec<_> = audit
+            .lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .filter(|v| {
+                v["container"] == format!("{run}:query:select:reader") && v["target"] == "agent-hub"
+            })
+            .map(|v| v["allowed"].clone())
+            .collect();
+        assert_eq!(decisions, [allowed], "{audit}");
+        eprintln!(
+            "{run} Succeeded, agent-hub tool={tool} allowed={allowed}, selection={selection}"
+        );
+    }
+    home.run(&["daemon", "stop", &id]);
 }
 
 #[tokio::test]
@@ -598,8 +1022,10 @@ fn compiler_requires_explicit_script_target_and_permission() {
         home.cmd(&["compile", "parent"]).output().unwrap()
     };
     let mut doc = script("parent", "print(1)");
-    grant(&mut doc, "invoke_sop:child");
-    assert!(compile(&doc).status.success());
+    for ok_key in ["invoke_sop:child", "mention", "query_memory", "put_memory"] {
+        grant(&mut doc, ok_key);
+        assert!(compile(&doc).status.success(), "{ok_key}");
+    }
     for key in [
         "*",
         "invoke_sop:*",
@@ -615,7 +1041,7 @@ fn compiler_requires_explicit_script_target_and_permission() {
     doc["spec"]["nodes"][0]["workers"][0]["permissions"]["allowedTools"] = json!(["*"]);
     assert!(!compile(&doc).status.success());
     let agent = &mut doc["spec"]["nodes"][0]["workers"][0]["agents"][0];
-    agent["entry"] = json!({"kind":"llm"});
+    agent.as_object_mut().unwrap().remove("entrypoint");
     agent["ref"] = json!("agent.md");
     fs::write(
         home.path().join("packages/parent/agent.md"),
@@ -1228,10 +1654,10 @@ async fn self_revision_pins_the_first_judges_exact_receipt_after_both_agents_res
     let mut doc = script("selfcheck", "pass");
     let judge = |name: &str, delay: &str| {
         json!({
-      "name":name,"entry":{"kind":"script","command":["python3","-c",format!(r#"import time,os,json
+      "name":name,"entrypoint":["python3","-c",format!(r#"import time,os,json
 if os.environ['AG_INPUT_SEQ']=='2': time.sleep(3)
 time.sleep({delay})
-print(json.dumps(dict(kind='Verdict',status=300,summary='review',refs=['report']),indent={}))"#,if name=="alpha"{2}else{4})]},
+print(json.dumps(dict(kind='Verdict',status=300,summary='review',refs=['report']),indent={}))"#,if name=="alpha"{2}else{4})],
       "outputs":[{"key":"report","path":"$stdout","format":"json"}]})
     };
     let worker = &mut doc["spec"]["nodes"][0]["workers"][0];
@@ -1316,7 +1742,7 @@ print(json.load(urllib.request.urlopen(req,timeout=4))['run_id'])"#,
     worker["agents"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"name":"peer","entry":{"kind":"script","command":["python3","-c","pass"]}}));
+        .push(json!({"name":"peer","entrypoint":["python3","-c","pass"]}));
     worker["routing"] = json!({"entryAgents":["main","peer"]});
     home.install(&parent);
     let rec = home.up();
@@ -1734,4 +2160,246 @@ print(json.dumps(dict(kind="Report",status=400,summary="hold")))"#,
     m["msg_id"] = json!("after");
     assert!(client.teacher(id, Some(&m)).await.is_err());
     assert_eq!(b["pending_gates"][0]["prompt"], "hold");
+}
+
+#[tokio::test]
+async fn daemon_service_wakes_idle_sibling_via_mention_without_pod_reset() {
+    let home = Home::new();
+    let ep = fixed_endpoint();
+    let srv_py = r#"import json, os, urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+def sidecar(payload):
+    req = urllib.request.Request(
+        os.environ['AGENTGENOME_ENDPOINT'] + '/v1/agent/tool',
+        data=json.dumps(payload).encode(),
+        headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.environ['AGENTGENOME_TOKEN']},
+    )
+    return json.load(urllib.request.urlopen(req, timeout=4))
+
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        msg = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        p = msg['payload']
+        if msg.get('mode') == 'nl':
+            qid = p['qid']
+            sidecar({'tool': 'mention', 'target': {'agent_name': 'nl'}, 'summary': qid, 'detail': p['text'], 'branch_ref': None, 'impact': 'alters_next_decision'})
+            out = {'kind': 'Report', 'status': 100, 'summary': 'queued', 'checkpoints': [], 'refs': [qid], 'action_hint': None}
+        else:
+            items = sidecar({'tool': 'query_memory', 'tag': 'nl:' + p['nl_id'], 'limit': 1}).get('items', [])
+            out = {'kind': 'Report', 'status': 200 if items else 100, 'summary': items[0]['summary'] if items else 'pending', 'checkpoints': [], 'refs': [], 'action_hint': None}
+        raw = json.dumps(out).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+    def log_message(self, *a): pass
+
+HTTPServer((os.environ['AG_SERVICE_HOST'], int(os.environ['AG_SERVICE_PORT'])), H).serve_forever()"#;
+
+    let nl_py = r#"import json, os, sys, urllib.request
+qid = json.load(sys.stdin)['brief']['summary']
+req = urllib.request.Request(
+    os.environ['AGENTGENOME_ENDPOINT'] + '/v1/agent/tool',
+    data=json.dumps({'tool': 'put_memory', 'tag': 'nl:' + qid, 'summary': 'matched:' + qid, 'branch': None, 'content_ref': None}).encode(),
+    headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.environ['AGENTGENOME_TOKEN']},
+)
+urllib.request.urlopen(req, timeout=4).read()"#;
+
+    let doc = json!({
+        "apiVersion": "agentgenome.io/v1",
+        "kind": "Genome",
+        "metadata": {"name": "dual-hub", "namespace": "system"},
+        "spec": {
+            "policy": {"endpoint": ep, "soft_quota": true},
+            "nodes": [{
+                "id": "serve",
+                "workers": [{
+                    "id": "hub",
+                    "goal": "Serve exact and wake nl on demand",
+                    "quota": {"maxDepth": 1},
+                    "permissions": {"allowedTools": ["mention", "put_memory", "query_memory"]},
+                    "routing": {"entryAgents": ["directory"], "allowedMentions": {"directory": ["nl"]}},
+                    "agents": [
+                        {"name": "directory", "tags": ["server"], "primitives": ["mention", "query_memory"], "entrypoint": ["python3", "-u", "-c", srv_py], "mountBranch": "main"},
+                        {"name": "nl", "primitives": ["put_memory"], "entrypoint": ["python3", "-u", "-c", nl_py], "mountBranch": "nl"}
+                    ]
+                }]
+            }]
+        }
+    });
+    home.install(&doc);
+    let rec = home.up();
+    let id = home.json(&["daemon", "apply", "dual-hub"])["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Initially ONLY `directory` is running (`nl` has 0 processes!)
+    let initial_ps = home.until(&["agentd", "ps"], |v| {
+        v.as_array().is_some_and(|xs| {
+            xs.len() == 1
+                && xs[0]["container_id"]
+                    .as_str()
+                    .is_some_and(|c| c.ends_with(":directory"))
+                && xs[0]["state"] == "running"
+        })
+    });
+    let orig_pid = initial_ps[0]["pid"].as_u64().unwrap();
+
+    let client =
+        agentgenome::core::client::CoreClient::new(rec.endpoint, rec.token, Duration::from_secs(6))
+            .unwrap();
+    wait_teacher(&client, &id, "running", 1).await;
+    for (idx, qid) in ["q1", "q2"].into_iter().enumerate() {
+        let enq = client
+            .teacher(
+                &id,
+                Some(&json!({"action":"send","msg_id":format!("enq-{idx}"),"kind":"query","mode":"nl","payload":{"qid":qid,"text":"find report tool"}})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enq["status"], 100);
+        let start = Instant::now();
+        loop {
+            let poll = client
+                .teacher(
+                    &id,
+                    Some(&json!({"action":"send","msg_id":format!("poll-{idx}-{}", start.elapsed().as_millis()),"kind":"query","mode":"exact","payload":{"nl_id":qid}})),
+                )
+                .await
+                .unwrap();
+            if poll["status"] == 200 {
+                assert_eq!(poll["summary"], format!("matched:{qid}"));
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(6), "{poll}");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+    // Wait > 1.2s (past Daemon 1000ms crash backoff) and prove Pod was NOT reset (`orig_pid` unchanged, `nl` resting `idle`)!
+    tokio::time::sleep(Duration::from_millis(1250)).await;
+    let after_ps = home.json(&["agentd", "ps"]);
+    let arr = after_ps.as_array().unwrap();
+    assert_eq!(arr.len(), 2, "{after_ps}");
+    let dir_c = arr
+        .iter()
+        .find(|c| c["container_id"].as_str().unwrap().ends_with(":directory"))
+        .unwrap();
+    let nl_c = arr
+        .iter()
+        .find(|c| c["container_id"].as_str().unwrap().ends_with(":nl"))
+        .unwrap();
+    assert_eq!(dir_c["pid"].as_u64(), Some(orig_pid));
+    assert_eq!(dir_c["state"], "running");
+    assert_eq!(nl_c["state"], "idle");
+
+    home.run(&["daemon", "stop", &id]);
+}
+
+#[tokio::test]
+async fn probe_runs_or_mentions_or_blocks_before_a_single_result_check() {
+    for mode in ["match", "adapt", "denied"] {
+        let home = Home::new();
+        let mut doc = script(
+            "probe",
+            r#"import os,json,urllib.request,pathlib
+from pathlib import Path
+mode=Path('.genome/probe-mode').read_text()
+Path('probe.json').write_text(json.dumps({'environment':mode}))
+if mode=='match':
+    exec(Path('.genome/original').read_text())
+elif mode=='adapt':
+    body=dict(tool='mention',target=dict(agent_name='adapter'),summary='adapt',detail='probe.json',branch_ref=None,impact='alters_next_decision')
+    req=urllib.request.Request(os.environ['AGENTGENOME_ENDPOINT']+'/v1/agent/tool',data=json.dumps(body).encode(),headers={'Content-Type':'application/json','Authorization':'Bearer '+os.environ['AGENTGENOME_TOKEN']})
+    urllib.request.urlopen(req,timeout=3).read()
+print(json.dumps(dict(kind='Report',status=400 if mode=='denied' else 200,summary=mode)))
+"#,
+        );
+        grant(&mut doc, "mention");
+        let n = &mut doc["spec"]["nodes"][0];
+        n["contract"] = json!({"verifier":"spec/verify_result.sh","requiredOutputs":["result"]});
+        let w = &mut n["workers"][0];
+        w["mounts"] = json!([{"from":"mounts/mode","to":".genome/probe-mode"},{"from":"mounts/original","to":".genome/original"}]);
+        w["routing"] = json!({"entryAgents":["main"],"allowedMentions":{"main":["adapter"]}});
+        w["agents"][0]["outputs"] = json!([{"key":"result","path":"result.txt","format":"markdown","required":false},{"key":"probe","path":"probe.json","format":"json","required":false}]);
+        // 用可重复的 Script 替身验证真实 Sidecar 唤醒，无需供应商凭据。
+        w["agents"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"adapter","mountBranch":"main",
+            "entrypoint":["sh","-c","grep -q adapt probe.json && printf 42 >result.txt"],
+            "outputs":[{"key":"probe","path":"probe.json","format":"json"},{"key":"result","path":"result.txt","format":"markdown"}]}));
+        home.install(&doc);
+        let root = home.path().join("packages/probe");
+        fs::create_dir(root.join("spec")).unwrap();
+        fs::create_dir(root.join("mounts")).unwrap();
+        fs::write(root.join("mounts/mode"), mode).unwrap();
+        fs::write(
+            root.join("mounts/original"),
+            "Path('result.txt').write_text(str(6*7))",
+        )
+        .unwrap();
+        fs::write(
+            root.join("spec/verify_result.sh"),
+            "#!/bin/sh\ntest \"$(cat \"$1/result.txt\")\" = 42\n",
+        )
+        .unwrap();
+        let rec = home.up();
+        let client = agentgenome::core::client::CoreClient::new(
+            rec.endpoint,
+            rec.token,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let draft = home.run(&["draft", "probe"]);
+        let id = draft
+            .split("run_id=")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        home.run(&["apply", id]);
+        let start = Instant::now();
+        loop {
+            let t = client.get_run_trace(id).await.unwrap();
+            let node = &t["nodes"][0];
+            let phase = &t["run"]["status"]["phase"];
+            let blocked = node["node"]["status"]["brief"]["status"] == 400;
+
+            if phase == "succeeded" || blocked {
+                assert_eq!(blocked, mode == "denied");
+                let agents = node["workers"][0]["agents"].as_array().unwrap();
+                let adapter = agents
+                    .iter()
+                    .find(|a| a["spec"]["name"] == "adapter")
+                    .unwrap();
+                assert_eq!(
+                    adapter["status"]["delivered_seq"].as_u64().unwrap_or(0) > 0,
+                    mode == "adapt",
+                    "{adapter}"
+                );
+                if blocked {
+                    assert_eq!(node["node"]["status"]["gate_approved"], false);
+                    assert!(
+                        node["node"]["status"]["outputs"]
+                            .as_object()
+                            .unwrap()
+                            .is_empty()
+                    );
+                } else {
+                    assert!(node["node"]["status"]["outputs"]["result"]["id"].is_string());
+                }
+                break;
+            }
+            assert!(
+                phase != "failed" && start.elapsed() < Duration::from_secs(6),
+                "{mode} {phase} {} {}",
+                node["node"]["status"],
+                node["workers"][0]["agents"]
+            );
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
 }

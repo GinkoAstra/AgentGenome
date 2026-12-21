@@ -696,7 +696,32 @@ impl Manager {
                     rendered_prompt: prompt,
                     session_ref: r.view.sync.session_id.clone(),
                 };
-                let mount = crate::adapter::runtime::tool_mount(&dir, driver.name(), &spec)?;
+                // 与 agent-mcp 按同一逗号边界识别工具。服务绑定 name=URL 不授予工具权限。
+                let allowed = &r.req.relation.allowed_targets;
+                spec.granted_tools = spec
+                    .granted_tools
+                    .iter()
+                    .flat_map(|s| s.split(','))
+                    .filter(|s| {
+                        let tool = s.trim();
+                        if tool == "call_service" || tool.starts_with("call_service:") {
+                            !tool.contains('=') && allowed.iter().any(|t| t == tool)
+                        } else {
+                            true
+                        }
+                    })
+                    .map(str::to_owned)
+                    .collect();
+                let mount = crate::adapter::runtime::tool_mount(
+                    &dir,
+                    driver.name(),
+                    &spec,
+                    r.req
+                        .control
+                        .env
+                        .get("AG_MANAGED_SERVICES")
+                        .map(String::as_str),
+                )?;
                 let mut launch = driver.build_launch(
                     &spec,
                     &turn,
@@ -746,6 +771,8 @@ impl Manager {
         launch.env.insert("AGENTGENOME_TOKEN".into(), token.clone());
         cmd.current_dir(work)
             .args(&launch.args)
+            // 只采用 Controller 下发的本次路由标记。
+            .env_remove("AG_MANAGED_SERVICES")
             .envs(&r.req.control.env)
             .envs(&launch.env)
             .env("AG_IO_CONTRACT_PATH", path)

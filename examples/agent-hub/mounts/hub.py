@@ -1,7 +1,6 @@
-"""An exact, offline directory. The only writable store is inside this Pod."""
+"""确定性能力查询与隔离交付。"""
 import collections
 import hashlib
-import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -9,9 +8,11 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 
 def segment(value):
@@ -51,8 +52,8 @@ def copy(source, dest):
 
 def brief(summary, status=200, rows=(), refs=(), hint=None):
     result = dict(kind="Report", status=status, summary=summary[:200],
-                  checkpoints=[r[:120] for r in rows[:5]], refs=list(refs[:5]), action_hint=hint)
-    if len(encode(result)) > 2048:
+                  checkpoints=list(rows), refs=list(refs), action_hint=hint)
+    if len(rows) > 5 or any(len(row) > 120 for row in rows) or len(encode(result)) > 2048:
         return brief("Response too large. Narrow the query.", 500)
     return result
 
@@ -65,6 +66,34 @@ def atomic(path, doc):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
         out.write(encode(doc))
     os.replace(out.name, path)
+
+
+def contract(item):
+    lines = []
+    rows = []
+
+    def add_port(header, schema):
+        line = f"{header} {schema}" if schema else header
+        lines.append(line)
+        if len(line) <= 120:
+            rows.append(line)
+        elif schema and len(header) <= 120 and len(schema) <= 120:
+            rows.extend((header, schema))
+        else:
+            rows.extend(line[i:i + 120] for i in range(0, len(line), 120))
+
+    for port in item["inputs"]:
+        required = "required" if port["required"] else "optional"
+        add_port(f"in: {port['key']} ({port['format']}, {required})", port["schema"])
+    for port in item["outputs"]:
+        add_port(f"out: {port['key']} ({port['format']})", port["schema"])
+
+    # 逐项放不下时，同一份简报内保留完整原文及端口间换行。
+    if len(rows) > 5:
+        text = "\n".join(lines)
+        rows = [text[i:i + 120] for i in range(0, len(text), 120)]
+    refs = [f"{key}={item[key]}" for key in ("sha256_16", "usage", "readme") if item[key]]
+    return brief(f"{item['type']} {item['version']} · {item['description']}", rows=rows, refs=refs)
 
 
 def checked(path):
@@ -103,11 +132,18 @@ class Hub:
             raise ValueError("invalid state root")
         state.mkdir(mode=0o700, exist_ok=True)
         self.catalog = json.loads((volume / "catalog.json").read_bytes())
+        self.gates_file = checked(state / "gates.json")
         self.gates = {}
+        if self.gates_file.exists():
+            now = time.time()
+            raw = json.loads(self.gates_file.read_bytes())
+            for k, v in raw.items():
+                if isinstance(v, list) and len(v) == 6 and v[0] > now:
+                    self.gates[k] = tuple(v)
         self.ledger = checked(state / "ledger.jsonl")
         self.counts = collections.Counter()
         if self.ledger.exists():
-            for line in self.ledger.read_text().splitlines():
+            for line in self.ledger.read_text(encoding="utf-8").splitlines():
                 self.counts[json.loads(line)["event"]] += 1
 
     def verify(self, item, source):
@@ -119,18 +155,25 @@ class Hub:
         name = ""
         event = "failure"
         try:
-            if set(msg) != {"msg_id", "from", "kind", "mode", "payload", "reply_to"}:
-                raise ValueError("invalid envelope")
-            if msg["mode"] != "exact" or not isinstance(msg["payload"], dict):
-                raise ValueError("only exact object requests supported")
-            if not isinstance(msg["msg_id"], str) or not 0 < len(msg["msg_id"]) <= 96:
-                raise ValueError("invalid message id")
-            if not isinstance(msg["from"], dict):
-                raise ValueError("invalid sender")
-            payload = msg["payload"]
-            if "name" in payload:
-                name = segment(payload["name"])
-            result, event = self.route(msg["kind"], name, payload, teacher)
+            if not isinstance(msg, dict):
+                raise ValueError("invalid request")
+            # Teacher 使用控制面信封，Sidecar 直接转发 SOP 的查询对象。
+            if not teacher and msg.get("kind") == "query" and "payload" not in msg:
+                payload = {k: v for k, v in msg.items() if k not in ("kind", "mode")}
+            else:
+                if set(msg) - {"mode"} != {"msg_id", "from", "kind", "payload", "reply_to"}:
+                    raise ValueError("invalid envelope")
+                if not isinstance(msg["msg_id"], str) or not 0 < len(msg["msg_id"]) <= 96:
+                    raise ValueError("invalid message id")
+                if not isinstance(msg["from"], dict) or not isinstance(msg["payload"], dict):
+                    raise ValueError("invalid sender or payload")
+                payload = msg["payload"]
+            if msg.get("mode", "exact") != "exact":
+                result = brief("InvalidArgument: use exact mode. Semantic selection belongs to the caller.", 400)
+            else:
+                if "name" in payload:
+                    name = segment(payload["name"])
+                result, event = self.route(msg["kind"], name, payload, teacher)
         except (ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
             result = brief(str(error) if isinstance(error, ValueError) else "Invalid request or resource", 500)
         self.counts[event] += 1
@@ -139,43 +182,90 @@ class Hub:
                                   caller="teacher" if teacher else "sop")) + b"\n")
         return result
 
+    def _save_gates(self):
+        atomic(self.gates_file, {k: list(v) for k, v in self.gates.items()})
+
+    def search(self, query_text, offset):
+        if not isinstance(query_text, str) or not 0 < len(query_text.strip()) <= 120:
+            raise ValueError("invalid search query")
+        terms = query_text.lower().split()[:8]
+        scored = []
+        for k, item in self.catalog.items():
+            fields = [(k, 3), (item["type"], 2), (item["description"], 1)]
+            fields.extend((port["key"], 1) for port in item["inputs"] + item["outputs"])
+            score = sum(weight for field, weight in fields for term in terms if term in field.lower())
+            if score:
+                scored.append((-score, k))
+        if not scored:
+            return brief("gap: no matching capability", 300), "gap"
+        scored.sort()
+        return self.page([k for _, k in scored], offset, "matches"), "search"
+
+    def page(self, keys, offset, label):
+        if type(offset) is not int or not 0 <= offset <= len(keys):
+            raise ValueError("bad offset")
+        page = keys[offset:offset + 5]
+        end = offset + len(page)
+        rows = []
+        for key in page:
+            item = self.catalog[key]
+            rows.append(f"{key} {item['type']} {item['version']} {item['description']}"[:120])
+        more = f"offset={end}" if end < len(keys) else None
+        return brief(f"{label} {end}/{len(keys)}", rows=rows, refs=page, hint=more)
+
+    def _export_copy(self, item, source):
+        out = checked(self.state / "exports" / item["sha256"] / item["name"])
+        if not out.exists():
+            copy(source, out)
+            for p in [*out.rglob("*"), out]:
+                p.chmod(0o500 if p.is_dir() else 0o400)
+        self.verify(item, out)
+        if any(p.stat().st_mode & 0o222 for p in [out, *out.rglob("*")]):
+            raise ValueError("Writable export")
+        return brief("read-only isolated copy", refs=[str(out)]), "export"
+
     def route(self, kind, name, payload, teacher):
         if kind == "report":
+            if payload:
+                raise ValueError("unexpected report options")
             return brief(" ".join(f"{k}={v}" for k, v in sorted(self.counts.items())) or "empty"), "report"
-        if kind not in ("query", "load"):
+        if kind not in ("query", "load", "unload"):
             raise ValueError("unsupported action")
-        if not name and kind == "query":
-            offset = payload.get("offset", 0)
-            if type(offset) is not int or not 0 <= offset <= len(self.catalog):
-                raise ValueError("bad offset")
-            keys = sorted(self.catalog)[offset:offset + 5]
-            end = offset + len(keys)
-            rows = [f"{k} {self.catalog[k]['type']} {self.catalog[k]['description'][:22]}" for k in keys]
-            more = f"offset={end}" if end < len(self.catalog) else None
-            return brief(f"catalog {end}/{len(self.catalog)}", rows=rows, hint=more), "catalog"
+        if kind == "query":
+            op = payload.get("op")
+            if op is not None:
+                if op != "status" or not name or set(payload) != {"op", "name", "cli"}:
+                    raise ValueError("unsupported query fields")
+            elif "name" in payload:
+                if set(payload) != {"name"}:
+                    raise ValueError("unsupported query fields")
+                item = self.catalog.get(name)
+                if not item:
+                    return brief(f"gap {name}", 300), "gap"
+                return contract(item), "hit"
+            elif "q" in payload:
+                if set(payload) - {"q", "offset"}:
+                    raise ValueError("unsupported query fields")
+                return self.search(payload["q"], payload.get("offset", 0))
+            elif set(payload) <= {"offset"}:
+                return self.page(sorted(self.catalog), payload.get("offset", 0), "catalog"), "catalog"
+            else:
+                raise ValueError("unsupported query fields")
         if not name:
             raise ValueError("missing name")
         item = self.catalog.get(name)
         if not item:
             return brief(f"gap {name}", 300), "gap"
-        if kind == "query" and payload.get("op", "query") == "query":
-            return brief(f"{name} {item['description']}", rows=[
-                f"{item['type']} {item['version']} {item['local_state']}",
-                f"sha256_16={item['sha256_16']} bytes={item['bytes']}"]), "hit"
         source = checked(self.volume / "source" / name)
         self.verify(item, source)
         if not teacher:
             if kind != "load" or set(payload) != {"name"}:
                 raise ValueError("SOPs may only request isolated copies")
-            out = checked(self.state / "exports" / item["sha256"] / name)
-            if not out.exists():
-                copy(source, out)
-                for p in [*out.rglob("*"), out]:
-                    p.chmod(0o500 if p.is_dir() else 0o400)
-            self.verify(item, out)
-            if any(p.stat().st_mode & 0o222 for p in [out, *out.rglob("*")]):
-                raise ValueError("Writable export")
-            return brief("read-only isolated copy", refs=[str(out)]), "export"
+            return self._export_copy(item, source)
+        if item["type"] == "sop":
+            if kind == "load" and set(payload) == {"name"}:
+                return self._export_copy(item, source)
+            raise ValueError("sop packages run via agentgenome, not host cli install")
         from matrix import CLIS
         from store import Paths
         import materialize
@@ -192,21 +282,35 @@ class Hub:
             return brief(f"{name} {cli} zero drift"), "status"
         if set(payload) - {"name", "cli", "approve", "gate_id"}:
             raise ValueError("unexpected load options")
+        if kind == "unload" and not home.exists():
+            raise ValueError("target not loaded")
         if "approve" not in payload and "gate_id" not in payload:
-            now = time.monotonic()
-            self.gates = {k:v for k,v in self.gates.items() if v[0] > now}
+            now = time.time()
+            self.gates = {k: v for k, v in self.gates.items() if v[0] > now}
             if len(self.gates) >= 128:
                 raise ValueError("approval queue full")
             gate = secrets.token_hex(16)
-            self.gates[gate] = now + 300, name, cli, item["sha256"], version
-            action = "back up and replace" if home.exists() else "install"
+            self.gates[gate] = (now + 300, kind, name, cli, item["sha256"], version)
+            self._save_gates()
+            if kind == "unload":
+                action = "unload"
+            else:
+                action = "back up and replace" if home.exists() else "install"
             return brief("pending_approval", 400, [f"{action} {name} on {cli}", "isolated target only",
                          f"sha256_16={item['sha256_16']} bytes={item['bytes']}"], [gate]), "preview"
         gate = segment(payload.get("gate_id"))
         permit = self.gates.pop(gate, None)
-        if payload.get("approve") is not True or not permit or time.monotonic() >= permit[0] or permit[1:] != (name, cli, item["sha256"], version):
+        self._save_gates()
+        if (payload.get("approve") is not True or not permit or time.time() >= permit[0]
+                or permit[1:] != (kind, name, cli, item["sha256"], version)):
             raise ValueError("approval missing, stale or mismatched")
         backup = checked(self.state / "_backup" / f"{time.time_ns()}-{gate}")
+        if kind == "unload":
+            self.check(paths, name, cli, item)
+            materialize.remove(name, paths, clis=[cli])
+            backup.parent.mkdir(exist_ok=True)
+            home.rename(backup)
+            return brief(f"{name} {cli} unloaded", refs=[backup.name]), "unload"
         if home.exists():
             backup.parent.mkdir(exist_ok=True)
             home.rename(backup)
@@ -247,16 +351,20 @@ class Hub:
 
 
 def serve():
+    verifier = Path(__file__).resolve().parents[1] / "spec/verify_hub.py"
+    subprocess.run([sys.executable, "-IB", verifier, Path.cwd()], check=True)
     sys.path.insert(0, str(Path(".genome/layers/hub-toolkit").resolve()))
-    hub = Hub(Path("volumes/hub-catalog"), Path("hub-state"))
     sidecar = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    verify_url = os.environ["AGENTGENOME_ENDPOINT"] + "/v1/service/verify-teacher"
+    endpoint = os.environ["AGENTGENOME_ENDPOINT"]
+    token = os.environ["AGENTGENOME_TOKEN"]
+    verify_url = endpoint + "/v1/service/verify-teacher"
+    hub = Hub(Path("volumes/hub-catalog"), Path("hub-state"))
 
     def verify_teacher(proof):
         if not proof:
             return False
         request = urllib.request.Request(verify_url, data=b"", headers={
-            "Authorization": "Bearer " + os.environ["AGENTGENOME_TOKEN"],
+            "Authorization": "Bearer " + token,
             "X-Agentgenome-Teacher": proof,
         })
         with sidecar.open(request, timeout=1) as response:
