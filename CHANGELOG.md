@@ -2,6 +2,20 @@
 
 Notable changes to AgentGenome are documented in this file.
 
+## v0.4.1 - 2026-12-21
+
+### Added
+
+- **Native Package Builder (`agentgenome build`) & `create-sop` v0.9.0:** Added pure-Rust `agentgenome build <PKG_DIR> [-o <ARCHIVE.tar.gz>]` enforcing static compilation, positive/negative/empty/zero-byte `spec/verify_*` replay, live execution of deterministic `Script` entrypoints, and reproducible archive packaging; upgraded built-in [`examples/create-sop`](examples/create-sop/genome.yaml) (`v0.9.0`) with four-section `USAGE.md`, control/data/state table decomposition, three-way `Probe + Agent` adaptation recipes, and golden output template freezing.
+- **Standard `Layer` Directory Cards & Service Discovery (`ag_connect.services` / `call_service`):** Standardized `layer.json` (`entry: "INDEX.md"` + `required_tools`) with single-line `<layer>` XML directory cards injected at container startup (scoping per-layer `INDEX.md` paths without cross-layer collisions), exposed running local services in host `ag_connect`, and added container-scoped `call_service` in `agent-mcp` strictly gated by Worker `allowedTools` and `spec.policy.uses`.
+- **Deterministic `agent-hub` v0.3.0 Contracts:** Upgraded [`examples/agent-hub`](examples/agent-hub/genome.yaml) (`v0.3.0`) to a zero-LLM single-container deterministic contract service indexing `USAGE.md` and typed `inputs`/`outputs` ports across skills, subagents, and SOP packages, with mandatory `spec/verify_hub.py` integrity checks before snapshot publication and socket bind.
+
+### Changed
+
+- **Unified `entrypoint` Manifest Field & Strict Input Validation (Action Required for Custom Packages):** Replaced legacy `agents[].entry` in `genome.yaml` with `agents[].entrypoint` (command array for deterministic Scripts or `.md` path for LLM Agents, preserving `ref` and `mounts`), removed `mode: "nl"` from `agent-hub` (`400 InvalidArgument`, delegating semantic selection to the caller), and enforced required `Run` input presence in `ag_apply_run` while allowing optional inputs to remain unset.
+
+---
+
 ## v0.4.0 - 2026-12-14
 
 ### Added

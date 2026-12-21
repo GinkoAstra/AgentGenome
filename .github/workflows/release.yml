@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create or update (e.g. v0.4.0)"
+        description: "Release tag to create or update (e.g. v0.4.1)"
         required: true
-        default: "v0.4.0"
+        default: "v0.4.1"
 
 permissions:
   contents: write
@@ -52,6 +52,8 @@ jobs:
       - name: Run unit & E2E tests (native targets)
         if: matrix.target != 'x86_64-apple-darwin'
         run: |
+          python3 -IB -c "import yaml" 2>/dev/null || python3 -m pip install --break-system-packages pyyaml
+          python3 -IB -c "import yaml"
           cargo test --release --locked --manifest-path rust/Cargo.toml --target "${{ matrix.target }}"
 
       - name: Package release archive
