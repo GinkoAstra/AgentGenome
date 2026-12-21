@@ -1,0 +1,77 @@
+name: Greet Pull Request Contributors
+
+on:
+  pull_request_target:
+    types: [opened, closed]
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  greet:
+    name: Welcome or Thank Contributor
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.pull_request.user.type == 'User' &&
+      !endsWith(github.event.pull_request.user.login, '[bot]') &&
+      github.event.pull_request.user.login != github.repository_owner &&
+      (github.event.action == 'opened' || github.event.pull_request.merged == true)
+    steps:
+      - name: Post welcome or merge thank-you comment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          EVENT_ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+          PR_MERGED: ${{ github.event.pull_request.merged }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+
+          # Defense-in-depth checks (no PR code is ever checked out).
+          if [[ "${PR_AUTHOR_TYPE}" != "User" || "${PR_AUTHOR}" == *"[bot]" ]]; then
+            exit 0
+          fi
+          if [[ "${PR_AUTHOR,,}" == "${REPO_OWNER,,}" ]]; then
+            exit 0
+          fi
+
+          AUTHOR_ENC="$(jq -rn --arg v "${PR_AUTHOR}" '$v | @uri')"
+          HISTORY_JSON="$(gh api --paginate "repos/${REPO}/issues?creator=${AUTHOR_ENC}&state=all&per_page=100" | jq -s 'add // []')"
+
+          MARKER=""
+          BODY=""
+
+          if [[ "${EVENT_ACTION}" == "opened" ]]; then
+            PRIOR_PRS="$(jq --argjson pr "${PR_NUMBER}" '[.[] | select(.pull_request != null and .number != $pr)] | length' <<<"${HISTORY_JSON}")"
+            if (( PRIOR_PRS > 0 )); then
+              echo "Returning contributor (@${PR_AUTHOR}, ${PRIOR_PRS} prior PRs); skipping welcome comment."
+              exit 0
+            fi
+            MARKER="<!-- agentgenome-pr-welcome -->"
+            BODY="$(printf '%s\nThanks for opening your first pull request in **AgentGenome**, @%s!\n\nA maintainer will review your changes soon. In the meantime, please make sure any relevant documentation or tests stay in sync with your update.\n' "${MARKER}" "${PR_AUTHOR}")"
+
+          elif [[ "${EVENT_ACTION}" == "closed" && "${PR_MERGED}" == "true" ]]; then
+            PRIOR_MERGED="$(jq --argjson pr "${PR_NUMBER}" '[.[] | select(.pull_request != null and .pull_request.merged_at != null and .number != $pr)] | length' <<<"${HISTORY_JSON}")"
+            MARKER="<!-- agentgenome-pr-merged -->"
+            if (( PRIOR_MERGED == 0 )); then
+              BODY="$(printf '%s\nThanks for your contribution, @%s — and congratulations on landing your first pull request in **AgentGenome**! Your changes have been merged into `%s`.\n' "${MARKER}" "${PR_AUTHOR}" "${BASE_REF}")"
+            else
+              BODY="$(printf '%s\nThanks again for contributing to **AgentGenome**, @%s! Your pull request has been merged into `%s`.\n' "${MARKER}" "${PR_AUTHOR}" "${BASE_REF}")"
+            fi
+          else
+            exit 0
+          fi
+
+          EXISTING="$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments?per_page=100" | jq -s --arg m "${MARKER}" '(add // []) | map(select((.body // "") | contains($m))) | length')"
+          if (( EXISTING > 0 )); then
+            echo "Comment with ${MARKER} already exists on PR #${PR_NUMBER}; skipping."
+            exit 0
+          fi
+
+          jq -n --arg body "${BODY}" '{body: $body}' | gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --method POST --input - >/dev/null
+          echo "Posted ${MARKER} on PR #${PR_NUMBER} for @${PR_AUTHOR}."
