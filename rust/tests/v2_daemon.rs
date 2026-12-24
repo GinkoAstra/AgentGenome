@@ -3,21 +3,28 @@ use agentgenome::cli::daemon::{DaemonRecord, read_record};
 use serde_json::{Value, json};
 use std::{
     fs,
-    path::Path,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
 
-struct Home(tempfile::TempDir);
+struct Home {
+    dir: tempfile::TempDir,
+    bin: PathBuf,
+}
 impl Home {
     fn new() -> Self {
-        Self(tempfile::tempdir().unwrap())
+        Self {
+            dir: tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap(),
+            bin: fs::canonicalize(env!("CARGO_BIN_EXE_agentgenome")).unwrap(),
+        }
     }
     fn path(&self) -> &Path {
-        self.0.path()
+        self.dir.path()
     }
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agentgenome"));
+        let mut c = Command::new(&self.bin);
         c.current_dir(self.path())
             .env("HOME", self.path())
             .env("AGENTGENOME_HOME", self.path())
@@ -49,7 +56,93 @@ impl Home {
             .parse()
             .unwrap()
     }
+    fn runtime_argv(&self) -> [&[u8]; 5] {
+        [
+            self.bin.as_os_str().as_bytes(),
+            b"agentd",
+            b"serve",
+            b"--data-dir",
+            self.path().as_os_str().as_bytes(),
+        ]
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn owns_runtime(&self, pid: u32) -> bool {
+        fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|data| {
+            data.strip_suffix(&[0])
+                .is_some_and(|args| args.split(|&b| b == 0).eq(self.runtime_argv()))
+        })
+    }
+    #[cfg(target_os = "macos")]
+    fn owns_runtime(&self, pid: u32) -> bool {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: 只读查询参数缓冲区上限，不传递指针。
+        let Ok(mut len) = usize::try_from(unsafe { libc::sysconf(libc::_SC_ARG_MAX) }) else {
+            return false;
+        };
+        let mut data = vec![0u8; len];
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        // SAFETY: mib 含三个整数，data 可写 len 字节，长度指针有效，空输入仅请求读取。
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                data.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        rc == 0
+            && data
+                .get(..len)
+                .is_some_and(|d| darwin_runtime_matches(d, self.runtime_argv()))
+    }
 }
+
+fn darwin_runtime_matches(data: &[u8], argv: [&[u8]; 5]) -> bool {
+    let Some(body) = data.strip_prefix(&5_i32.to_ne_bytes()) else {
+        return false;
+    };
+    let mut fields = body.split(|&b| b == 0);
+    if fields.next() != Some(argv[0]) {
+        return false;
+    }
+    // 跳过可执行路径后的填充。最后一个参数必须以 NUL 结束，后续环境不参与匹配。
+    let mut args = fields.skip_while(|field| field.is_empty());
+    args.by_ref().take(argv.len()).eq(argv) && args.next().is_some()
+}
+
+#[test]
+fn darwin_runtime_identity_preserves_argv_boundaries() {
+    let argv: [&[u8]; 5] = [
+        b"/tmp/ag bin",
+        b"agentd",
+        b"serve",
+        b"--data-dir",
+        b"/tmp/a b",
+    ];
+    let record = |argc: i32, role: &[u8]| {
+        [
+            argc.to_ne_bytes().as_slice(),
+            b"/tmp/ag bin\0\0/tmp/ag bin\0",
+            role,
+            b"\0--data-dir\0/tmp/a b\0",
+        ]
+        .concat()
+    };
+    let mut valid = record(5, b"agentd\0serve");
+    assert!(!darwin_runtime_matches(&valid[..valid.len() - 1], argv));
+    valid.extend_from_slice(b"ENV=x\0");
+    assert!(darwin_runtime_matches(&valid, argv));
+    assert!(!darwin_runtime_matches(&record(4, b"agentd serve"), argv));
+    assert!(!darwin_runtime_matches(&record(5, b"agentd serve"), argv));
+    assert!(!darwin_runtime_matches(&record(4, b"agentd\0serve"), argv));
+    valid[4] = b'!'; // 只改内核报告的可执行路径，argv[0] 不变。
+    assert!(!darwin_runtime_matches(&valid, argv));
+}
+
 impl Drop for Home {
     fn drop(&mut self) {
         let pid = fs::read_to_string(self.path().join("agentd.pid"))
@@ -72,16 +165,7 @@ impl Drop for Home {
             }
         }
         // The runtime can start even when the control plane never writes its record.
-        if let Some(pid) = pid
-            && fs::read_to_string(format!("/proc/{pid}/cmdline")).is_ok_and(|s| {
-                let mut args = s.split('\0');
-                args.next() == Some(env!("CARGO_BIN_EXE_agentgenome"))
-                    && args.next() == Some("agentd")
-                    && args.next() == Some("serve")
-                    && args.next() == Some("--data-dir")
-                    && args.next() == self.path().to_str()
-            })
-        {
+        if let Some(pid) = pid.filter(|&pid| self.owns_runtime(pid)) {
             let _ = Command::new("kill").arg(pid.to_string()).status();
         }
     }
@@ -120,7 +204,7 @@ async fn task005_run_cancellation_preserves_completed_turns_only() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn task005_stop_checks_generation_and_owner_and_accepts_legacy_records() {
     let home = Home::new();
@@ -155,7 +239,7 @@ fn task005_stop_checks_generation_and_owner_and_accepts_legacy_records() {
     assert!(!file.exists());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn task005_explicit_data_dir_can_stop_its_own_server() {
     use std::io::{BufRead, BufReader};
@@ -212,6 +296,9 @@ fn reconnect_uses_independent_runtime() {
     let first = home.up();
     let pid = home.runtime_pid();
     assert_ne!(first.pid, pid);
+    assert!(home.owns_runtime(pid));
+    assert!(!home.owns_runtime(first.pid));
+    assert!(!Home::new().owns_runtime(pid));
     assert_eq!(home.json(&["agentd", "ps"]), json!([]));
     assert!(
         Command::new("kill")
@@ -244,7 +331,7 @@ fn bindings_are_private_validated_and_stable() {
     home.run(&["volume", "bind", "data", path]);
     assert_eq!(
         home.json(&["volume", "ls"])["data"],
-        json!({"host_dir":path,"mode":"ro"})
+        json!({"host_dir":dir.path().canonicalize().unwrap(),"mode":"ro"})
     );
     assert!(
         !home

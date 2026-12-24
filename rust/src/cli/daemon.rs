@@ -3,6 +3,8 @@
 //! automatically spawns `agentgenome serve` detached in the background and waits until healthy.
 
 use super::bootstrap::agentd_client;
+#[cfg(target_os = "macos")]
+use crate::adapter::agentd::start_ticks;
 use crate::core::client::CoreClient;
 use crate::core::protocol::{Error, Result};
 use crate::core::protocol::{cri::AgentdRuntime, ports::VolumeBinding};
@@ -202,6 +204,7 @@ pub async fn ensure_daemon(explicit_data_dir: Option<&Path>) -> Result<ReadyDaem
 }
 
 // Linux stat field 22. The parenthesized command can contain spaces and ')'.
+#[cfg(target_os = "linux")]
 fn start_ticks(pid: u32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     stat.rsplit_once(") ")?
@@ -210,6 +213,11 @@ fn start_ticks(pid: u32) -> Option<u64> {
         .nth(19)?
         .parse()
         .ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn start_ticks(_pid: u32) -> Option<u64> {
+    None
 }
 
 // Darwin's KERN_PROCARGS2 buffer starts with argc, the executable path,
@@ -319,10 +327,17 @@ fn owns_command(pid: i32, root: &Path, runtime: bool) -> bool {
     if path.is_absolute() {
         return path == root;
     }
-    PathBuf::from(format!("/proc/{pid}/cwd"))
-        .join(path)
-        .canonicalize()
-        .is_ok_and(|d| d == root)
+    #[cfg(target_os = "linux")]
+    {
+        PathBuf::from(format!("/proc/{pid}/cwd"))
+            .join(path)
+            .canonicalize()
+            .is_ok_and(|d| d == root)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 fn signal_owned(pid: i32, root: &Path, runtime: bool, ticks: Option<u64>) -> Result<bool> {

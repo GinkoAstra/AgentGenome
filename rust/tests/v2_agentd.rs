@@ -31,7 +31,7 @@ fn spawn(root: &Path) -> Child {
 }
 impl Service {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let client = AgentdClient::new(root.path(), "parent");
         let mut s = Self {
             proc: spawn(root.path()),
@@ -367,10 +367,25 @@ fn wait_until(mut check: impl FnMut() -> bool) {
         thread::sleep(Duration::from_millis(25));
     }
 }
+#[cfg(target_os = "linux")]
 fn alive(pid: u32) -> bool {
     fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
         .is_some_and(|s| !s.contains(") Z "))
+}
+#[cfg(not(target_os = "linux"))]
+fn alive(pid: u32) -> bool {
+    let output = Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "state="])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() || (output.status.code() == Some(1) && output.stderr.is_empty()),
+        "{output:?}"
+    );
+    let state = String::from_utf8(output.stdout).unwrap();
+    let state = state.trim();
+    !state.is_empty() && !state.starts_with('Z')
 }
 
 #[test]
@@ -761,10 +776,12 @@ print(json.dumps(dict(type='init',session_id='continuous')))
 fn normal_exit_and_auto_restart_while_agentd_offline() -> Test {
     let mut s = Service::new();
     let req = s.request(
-        r#"import os,time
+        r#"import os,sys,time
 pid=os.fork()
 if not pid:
-    os.setpgid(0,0)
+    # Linux 还会收割脱组后代，其他平台由 supervisor 清理原进程组。
+    if sys.platform == 'linux':
+        os.setpgid(0,0)
     time.sleep(6)
     os._exit(0)
 open("descendant","w").write(str(pid))

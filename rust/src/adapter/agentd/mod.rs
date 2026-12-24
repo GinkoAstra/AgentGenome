@@ -6,6 +6,8 @@ mod runtime;
 mod server;
 mod store;
 pub use client::AgentdClient;
+#[cfg(target_os = "macos")]
+pub(crate) use runtime::ticks as start_ticks;
 pub use runtime::{exec_turn, supervise};
 pub use server::serve;
 

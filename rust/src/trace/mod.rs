@@ -355,6 +355,16 @@ struct BodyQuery {
     version: Option<String>,
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
+fn matches_event_file(path: &std::path::Path, meta: &std::fs::Metadata) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let sym = std::fs::symlink_metadata(path)?;
+    Ok(!sym.file_type().is_symlink()
+        && meta.is_file()
+        && sym.dev() == meta.dev()
+        && sym.ino() == meta.ino())
+}
+
 impl TraceService {
     fn events(&self, id: &str, cursor: u64) -> Result<serde_json::Value> {
         use std::os::unix::fs::OpenOptionsExt;
@@ -378,11 +388,17 @@ impl TraceService {
             .open(&path)
         {
             Ok(file) => {
-                use std::os::fd::AsRawFd;
                 let meta = file.metadata()?;
-                if !meta.is_file()
-                    || std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))? != path
-                {
+                #[cfg(target_os = "linux")]
+                let valid = {
+                    use std::os::fd::AsRawFd;
+                    meta.is_file()
+                        && std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?
+                            == path
+                };
+                #[cfg(not(target_os = "linux"))]
+                let valid = matches_event_file(&path, &meta)?;
+                if !valid {
                     return Err(Error::invalid("invalid events file"));
                 }
                 event_page(file, meta.len(), cursor, "live")
@@ -474,4 +490,31 @@ async fn view_body(
     Query(q): Query<BodyQuery>,
 ) -> Response {
     read_data(move || svc.body(&id, &q.key, q.version.as_deref())).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_event_file;
+    use std::fs;
+
+    #[test]
+    fn event_metadata_rejects_replaced_paths_and_directories() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.jsonl");
+        let file = fs::File::create(&path)?;
+        let meta = file.metadata()?;
+        assert!(matches_event_file(&path, &meta)?);
+
+        let moved = dir.path().join("original");
+        fs::rename(&path, &moved)?;
+        std::os::unix::fs::symlink(&moved, &path)?;
+        assert!(!matches_event_file(&path, &meta)?);
+
+        let replacement = dir.path().join("replacement");
+        fs::write(&replacement, b"")?;
+        fs::rename(&replacement, &path)?;
+        assert!(!matches_event_file(&path, &meta)?);
+        assert!(!matches_event_file(dir.path(), &dir.path().metadata()?)?);
+        Ok(())
+    }
 }

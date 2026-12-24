@@ -61,6 +61,7 @@ fn running(r: &Record) -> bool {
 fn denied() -> Error {
     Error::unauthorized("only relation.parent controls this container")
 }
+#[cfg(target_os = "linux")]
 fn ticks(pid: u32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let fields = stat.rsplit_once(") ")?.1;
@@ -68,6 +69,36 @@ fn ticks(pid: u32) -> Option<u64> {
         return None;
     }
     fields.split_whitespace().nth(19)?.parse().ok()
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn ticks(pid: u32) -> Option<u64> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    // SAFETY: PROC_PIDTBSDINFO 同步写入对齐且足长的 proc_bsdinfo 缓冲区。
+    // 该结构只含整数和整数数组，已预先清零，仅在返回完整结构时读取。
+    let info = unsafe {
+        if libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        ) != size
+        {
+            return None;
+        }
+        info.assume_init()
+    };
+    if info.pbi_status == libc::SZOMB {
+        return None;
+    }
+    let micros = info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec;
+    (micros != 0).then_some(micros)
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn ticks(_pid: u32) -> Option<u64> {
+    None
 }
 fn signal_group(id: u32, sig: i32) -> bool {
     let Ok(id) = i32::try_from(id) else {
@@ -109,6 +140,7 @@ pub fn supervise(args: &[String]) -> Result<()> {
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.args(["agentd", "__exec", program]);
     cmd.args(argv).stdout(fs::File::create(output)?);
+    #[cfg(target_os = "linux")]
     // SAFETY: PR_SET_CHILD_SUBREAPER takes an integer flag, no borrowed pointers.
     if unsafe {
         libc::prctl(
@@ -142,9 +174,9 @@ pub fn supervise(args: &[String]) -> Result<()> {
     signal_group(pid, libc::SIGKILL);
     // This supervisor is single threaded and has no other children. Reap even
     // descendants which changed group, repeating when another level is adopted.
-    let children = "/proc/thread-self/children";
+    #[cfg(target_os = "linux")]
     loop {
-        let pids = fs::read_to_string(children)?;
+        let pids = fs::read_to_string("/proc/thread-self/children")?;
         if pids.trim().is_empty() {
             break;
         }
