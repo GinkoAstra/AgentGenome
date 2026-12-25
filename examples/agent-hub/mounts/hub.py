@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -394,10 +395,15 @@ def serve():
         def log_message(self, *args):
             pass
 
+    class LocalHTTPServer(HTTPServer):
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
     host = os.environ["AG_SERVICE_HOST"]
     if host != "127.0.0.1":
         raise ValueError("agent-hub requires IPv4 loopback")
-    HTTPServer((host, int(os.environ["AG_SERVICE_PORT"])), Handler).serve_forever()
+    LocalHTTPServer((host, int(os.environ["AG_SERVICE_PORT"])), Handler).serve_forever()
 
 
 if __name__ == "__main__":

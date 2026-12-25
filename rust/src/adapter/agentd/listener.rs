@@ -120,6 +120,9 @@ pub(super) fn owns_listener(pid: u32, addr: SocketAddr) -> bool {
     let Ok(output) = std::process::Command::new("/usr/sbin/lsof")
         .args([
             "-nP",
+            "-l",
+            "-b",
+            "-w",
             "-a",
             &format!("-iTCP:{}", addr.port()),
             "-sTCP:LISTEN",
@@ -129,7 +132,9 @@ pub(super) fn owns_listener(pid: u32, addr: SocketAddr) -> bool {
     else {
         return false;
     };
-    output.status.success()
+    // macOS lsof 遇到无权限挂载点等非致命告警时也会返回退出码 1，但仍会输出匹配监听项；
+    // 无匹配时 stdout 为空，darwin_listeners_owned 仍按空集合 fail-closed 返回 false。
+    matches!(output.status.code(), Some(0 | 1))
         && std::str::from_utf8(&output.stdout)
             .is_ok_and(|text| darwin_listeners_owned(pid, &parse_darwin_lsof_listeners(text, addr)))
 }

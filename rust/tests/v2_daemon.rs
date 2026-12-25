@@ -939,17 +939,23 @@ async fn hub_restart_volume_and_stop() {
     let endpoint = fixed_endpoint();
     let mut hub = script(
         "hub",
-        r#"import time, os
+        r#"import time, os, socketserver
 assert open('volumes/cache/seed').read() == 'hub'
 from http.server import BaseHTTPRequestHandler,HTTPServer
+class LocalHTTP(HTTPServer):
+ def server_bind(self):
+  socketserver.TCPServer.server_bind(self)
+  self.server_name,self.server_port=self.server_address[:2]
 class Hub(BaseHTTPRequestHandler):
+ def address_string(self):
+  return self.client_address[0]
  def do_GET(self):
   self.send_response(200)
   self.end_headers()
   self.wfile.write(b'hub-ready')
  def do_POST(self):
   self.do_GET()
-server=HTTPServer((os.environ['AG_SERVICE_HOST'],int(os.environ['AG_SERVICE_PORT'])), Hub)
+server=LocalHTTP((os.environ['AG_SERVICE_HOST'],int(os.environ['AG_SERVICE_PORT'])), Hub)
 assert os.environ['AG_SERVICE_ENDPOINT'].endswith(':'+str(server.server_port))
 server.serve_forever()"#,
     );
@@ -2164,9 +2170,15 @@ async fn teacher_registered_service_replay_and_bounded_response() {
     let home = Home::new();
     let mut hub = script(
         "channelhub",
-        r#"import os,json
+        r#"import os,json,socketserver
 from http.server import BaseHTTPRequestHandler,HTTPServer
+class LocalHTTP(HTTPServer):
+ def server_bind(self):
+  socketserver.TCPServer.server_bind(self)
+  self.server_name,self.server_port=self.server_address[:2]
 class H(BaseHTTPRequestHandler):
+ def address_string(self):
+  return self.client_address[0]
  def do_POST(self):
   d=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
   assert d['from']['caller_type']=='teacher'
@@ -2174,7 +2186,7 @@ class H(BaseHTTPRequestHandler):
   self.send_response(200)
   self.end_headers()
   self.wfile.write(b'x'*2049 if d['payload']=='big' else json.dumps(dict(kind="Report",status=200,summary=str(self.server.n))).encode())
-s=HTTPServer((os.environ['AG_SERVICE_HOST'],int(os.environ['AG_SERVICE_PORT'])),H)
+s=LocalHTTP((os.environ['AG_SERVICE_HOST'],int(os.environ['AG_SERVICE_PORT'])),H)
 s.n=0
 s.serve_forever()"#,
     );
@@ -2253,8 +2265,13 @@ print(json.dumps(dict(kind="Report",status=400,summary="hold")))"#,
 async fn daemon_service_wakes_idle_sibling_via_mention_without_pod_reset() {
     let home = Home::new();
     let ep = fixed_endpoint();
-    let srv_py = r#"import json, os, urllib.request
+    let srv_py = r#"import json, os, socketserver, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class LocalHTTP(HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 def sidecar(payload):
     req = urllib.request.Request(
@@ -2265,6 +2282,8 @@ def sidecar(payload):
     return json.load(urllib.request.urlopen(req, timeout=4))
 
 class H(BaseHTTPRequestHandler):
+    def address_string(self):
+        return self.client_address[0]
     def do_POST(self):
         msg = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         p = msg['payload']
@@ -2283,7 +2302,7 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(raw)
     def log_message(self, *a): pass
 
-HTTPServer((os.environ['AG_SERVICE_HOST'], int(os.environ['AG_SERVICE_PORT'])), H).serve_forever()"#;
+LocalHTTP((os.environ['AG_SERVICE_HOST'], int(os.environ['AG_SERVICE_PORT'])), H).serve_forever()"#;
 
     let nl_py = r#"import json, os, sys, urllib.request
 qid = json.load(sys.stdin)['brief']['summary']
