@@ -10,6 +10,9 @@ use std::{
     sync::Arc,
 };
 use tempfile::TempDir;
+fn tempdir() -> Result<TempDir> {
+    Ok(tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?)
+}
 fn single_agent_worker(local_id: &str, deps: &[&str], quota: Quota) -> WorkerTemplate {
     WorkerTemplate {
         local_id: local_id.into(),
@@ -129,7 +132,7 @@ fn api(dir: &Path) -> Result<Arc<CoreApi>> {
 }
 #[test]
 fn fixed_service_binding_is_immutable_before_first_status_sync() -> Result<()> {
-    let tmp = TempDir::new()?;
+    let tmp = tempdir()?;
     let api = api(tmp.path())?;
     let scheduler = SchedulerRunner::new("sched", "kubelet-local", api.clone());
     let run = api.create_run(
@@ -166,7 +169,7 @@ fn fixed_service_binding_is_immutable_before_first_status_sync() -> Result<()> {
 
 #[test]
 fn slot_reservation_is_global_even_before_status_sync() -> Result<()> {
-    let tmp = TempDir::new()?;
+    let tmp = tempdir()?;
     let api = api(tmp.path())?;
     let sched = SchedulerRunner::new("sched", "kubelet-local", api.clone()).with_limit(1);
     let mut ids = vec![];
@@ -241,7 +244,7 @@ fn config(dir: &Path) -> BootstrapConfig {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn live_revision_reconnect_and_release() -> Result<()> {
-    let tmp = TempDir::new()?;
+    let tmp = tempdir()?;
     let dir = tmp.path();
     let _service = service(dir).await?;
     let rt = agentd_client(dir, "kubelet-local");
@@ -657,7 +660,7 @@ impl SchedulerPlugin for Custom {
 }
 #[test]
 fn registered_plugin_routes_and_stale_batch_rolls_back() -> Result<()> {
-    let tmp = TempDir::new()?;
+    let tmp = tempdir()?;
     let api = api(tmp.path())?;
     let mut sched = SchedulerRunner::new("sched", "kubelet-local", api.clone());
     sched.register(Arc::new(Custom));
@@ -713,7 +716,7 @@ fn registered_plugin_routes_and_stale_batch_rolls_back() -> Result<()> {
 fn volume_publish_requires_binding_and_write_permission() -> Result<()> {
     use agentgenome::core::protocol::ports::NamespaceManager;
     use std::{fs, os::unix::fs::symlink};
-    let tmp = TempDir::new()?;
+    let tmp = tempdir()?;
     let dir = tmp.path();
     let ro = dir.join("readonly");
     let rw = dir.join("out");
@@ -772,7 +775,7 @@ fn volume_publish_requires_binding_and_write_permission() -> Result<()> {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn real_script_rejected_by_write_fence() -> Result<()> {
-    let dir = TempDir::new()?;
+    let dir = tempdir()?;
     let _daemon = service(dir.path()).await?;
     let sys = launch_system(config(dir.path())).await?;
     let graph = pipeline(&[("bad", "open('outside.txt','w').write('bad')")])?;
@@ -808,7 +811,7 @@ async fn real_script_rejected_by_write_fence() -> Result<()> {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn concurrent_last_slot_rolls_back_entire_losing_batch() -> Result<()> {
-    let tmp = TempDir::new()?;
+    let tmp = tempdir()?;
     let api = api(tmp.path())?;
     let sched = SchedulerRunner::new("sched", "kubelet-local", api.clone()).with_limit(1);
     let mut batch = vec![];
@@ -855,7 +858,7 @@ async fn concurrent_last_slot_rolls_back_entire_losing_batch() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn legacy_contract_uses_a_real_oneshot_and_repairs_before_export() -> Result<()> {
-    let dir = TempDir::new()?;
+    let dir = tempdir()?;
     let _daemon = service(dir.path()).await?;
     let sys = launch_system(config(dir.path())).await?;
     let actor = Actor::publisher("p");
@@ -915,7 +918,7 @@ async fn legacy_contract_uses_a_real_oneshot_and_repairs_before_export() -> Resu
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn malformed_control_document_cannot_approve_a_node() -> Result<()> {
-    let dir = TempDir::new()?;
+    let dir = tempdir()?;
     let _daemon = service(dir.path()).await?;
     let sys = launch_system(config(dir.path())).await?;
     for len in [201, 65536] {
@@ -1008,7 +1011,7 @@ fn pure_expand_join_and_child_run_wakeup_are_once_only() -> Result<()> {
 #[test]
 fn fixed_service_draft_cannot_hide_a_live_provider() -> Result<()> {
     use agentgenome::core::protocol::ports::StateRepository;
-    let dir = TempDir::new()?;
+    let dir = tempdir()?;
     let repo = SqliteRepository::new(Arc::new(SqlitePool::open(
         dir.path().join("state.sqlite3"),
     )?));
@@ -1165,7 +1168,7 @@ fn daemon_restarts_if_second_root_exits() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn optional_and_stdout_outputs_survive_oneshot_and_do_not_block_other_pods() -> Result<()> {
-    let dir = TempDir::new()?;
+    let dir = tempdir()?;
     let _daemon = service(dir.path()).await?;
     let sys = launch_system(config(dir.path())).await?;
     let actor = Actor::publisher("test");
@@ -1234,7 +1237,7 @@ async fn optional_and_stdout_outputs_survive_oneshot_and_do_not_block_other_pods
 
 #[test]
 fn created_without_heartbeat_releases_slot_and_rollback_keeps_revision_ancestor() -> Result<()> {
-    let dir = TempDir::new()?;
+    let dir = tempdir()?;
     let api = api(dir.path())?;
     let run = api.create_run(
         &Actor::publisher("p"),
@@ -1280,7 +1283,7 @@ fn created_without_heartbeat_releases_slot_and_rollback_keeps_revision_ancestor(
 #[test]
 fn merge_replay_recovers_previous_head_without_repeating_commit() -> Result<()> {
     use agentgenome::core::protocol::ports::{MergeOutcome, NamespaceManager};
-    let dir = TempDir::new()?;
+    let dir = tempdir()?;
     let ns = GitNamespaceManager::new(dir.path())?;
     let (pod, base) = ns.init_pod("work", &Default::default(), &Default::default())?;
     std::fs::write(pod.join("shared/output"), "data")?;
@@ -1345,7 +1348,7 @@ fn oversized_codex_message_is_not_an_ordinary_success() {
 #[test]
 fn resume_topic_merge_after_dirty_main_checkpoint() -> Result<()> {
     use agentgenome::core::protocol::ports::{MergeOutcome, NamespaceManager};
-    let dir = TempDir::new()?;
+    let dir = tempdir()?;
     let ns = GitNamespaceManager::new(dir.path())?;
     let (pod, base) = ns.init_pod("test", &Default::default(), &Default::default())?;
     let (topic, _) = ns.ensure_branch(&pod, "topic", &base)?;

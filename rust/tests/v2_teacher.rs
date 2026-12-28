@@ -3,7 +3,7 @@ use std::{fs, process::Command};
 
 #[test]
 fn mcp_only_single_host_roundtrip() {
-    let home = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let run = |op: &str, client: &str| {
         Command::new(env!("CARGO_BIN_EXE_agentgenome"))
             .env("HOME", home.path())
@@ -70,7 +70,7 @@ fn mcp_only_single_host_roundtrip() {
 
 #[tokio::test]
 async fn pure_executable_verifier_and_ag_connect_services_discovery() {
-    let home = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let ag_home = home.path().join(".agentgenome");
     let bin = env!("CARGO_BIN_EXE_agentgenome");
     let cli = |args: &[&str]| -> String {
@@ -195,7 +195,7 @@ spec:
           agents:
             - name: srv
               tags: [server]
-              entrypoint: [python3, -c, "import os;from http.server import BaseHTTPRequestHandler,HTTPServer;HTTPServer((os.environ['AG_SERVICE_HOST'],int(os.environ['AG_SERVICE_PORT'])),BaseHTTPRequestHandler).serve_forever()"]
+              entrypoint: [python3, -c, "import os,socketserver;from http.server import BaseHTTPRequestHandler,HTTPServer\nclass S(HTTPServer):\n def server_bind(self):\n  socketserver.TCPServer.server_bind(self)\n  self.server_name,self.server_port=self.server_address[:2]\nS((os.environ['AG_SERVICE_HOST'],int(os.environ['AG_SERVICE_PORT'])),BaseHTTPRequestHandler).serve_forever()"]
               mountBranch: main
 "#
         ),
