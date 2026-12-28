@@ -15,26 +15,9 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    name: Build (${{ matrix.label }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: linux-x86_64
-            runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive: agentgenome-linux-x86_64.tar.gz
-          - label: macos-arm64
-            runner: macos-latest
-            target: aarch64-apple-darwin
-            archive: agentgenome-macos-arm64.tar.gz
-          - label: macos-x86_64
-            runner: macos-latest
-            target: x86_64-apple-darwin
-            archive: agentgenome-macos-x86_64.tar.gz
-
+  build-linux:
+    name: Build (linux-x86_64)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -43,36 +26,83 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-          rustup target add "${{ matrix.target }}"
+          rustup target add x86_64-unknown-linux-gnu
 
       - name: Build release binary
         run: |
-          cargo build --release --locked --manifest-path rust/Cargo.toml --target "${{ matrix.target }}"
+          cargo build --release --locked --manifest-path rust/Cargo.toml --target x86_64-unknown-linux-gnu
 
-      - name: Run unit & E2E tests (native targets)
-        if: matrix.target != 'x86_64-apple-darwin'
+      - name: Run unit & E2E tests
         run: |
           python3 -IB -c "import yaml" 2>/dev/null || python3 -m pip install --break-system-packages pyyaml
           python3 -IB -c "import yaml"
-          cargo test --release --locked --manifest-path rust/Cargo.toml --target "${{ matrix.target }}"
+          cargo test --release --locked --manifest-path rust/Cargo.toml --target x86_64-unknown-linux-gnu
 
       - name: Package release archive
         run: |
-          mkdir -p dist/stage
-          cp "rust/target/${{ matrix.target }}/release/agentgenome" dist/stage/agentgenome
+          rm -rf dist/stage && mkdir -p dist/stage
+          cp rust/target/x86_64-unknown-linux-gnu/release/agentgenome dist/stage/agentgenome
           cp LICENSE README.md dist/stage/
           chmod +x dist/stage/agentgenome
-          tar -C dist/stage -czf "dist/${{ matrix.archive }}" agentgenome LICENSE README.md
+          tar -C dist/stage -czf dist/agentgenome-linux-x86_64.tar.gz agentgenome LICENSE README.md
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.archive }}
-          path: dist/${{ matrix.archive }}
+          name: agentgenome-linux-x86_64.tar.gz
+          path: dist/agentgenome-linux-x86_64.tar.gz
+
+  build-macos:
+    name: Build (macos-arm64 & macos-x86_64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Configure Rust toolchain & targets
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build release binaries (arm64 & x86_64)
+        run: |
+          cargo build --release --locked --manifest-path rust/Cargo.toml --target aarch64-apple-darwin
+          cargo build --release --locked --manifest-path rust/Cargo.toml --target x86_64-apple-darwin
+
+      - name: Run unit & E2E tests (native arm64)
+        run: |
+          python3 -IB -c "import yaml" 2>/dev/null || python3 -m pip install --break-system-packages pyyaml
+          python3 -IB -c "import yaml"
+          cargo test --release --locked --manifest-path rust/Cargo.toml --target aarch64-apple-darwin
+
+      - name: Package macOS release archives
+        run: |
+          for spec in "aarch64-apple-darwin:agentgenome-macos-arm64.tar.gz" "x86_64-apple-darwin:agentgenome-macos-x86_64.tar.gz"; do
+            target="${spec%%:*}"
+            archive="${spec#*:}"
+            rm -rf dist/stage && mkdir -p dist/stage
+            cp "rust/target/${target}/release/agentgenome" dist/stage/agentgenome
+            cp LICENSE README.md dist/stage/
+            chmod +x dist/stage/agentgenome
+            tar -C dist/stage -czf "dist/${archive}" agentgenome LICENSE README.md
+          done
+
+      - name: Upload macOS arm64 artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: agentgenome-macos-arm64.tar.gz
+          path: dist/agentgenome-macos-arm64.tar.gz
+
+      - name: Upload macOS x86_64 artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: agentgenome-macos-x86_64.tar.gz
+          path: dist/agentgenome-macos-x86_64.tar.gz
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build-linux, build-macos]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
